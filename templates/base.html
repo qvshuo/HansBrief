@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>{{ page_title }} · HansBrief</title>
+  <link rel="icon" type="image/png" href="/assets/favicon.png" />
+  <script>
+    (function () {
+      var mq = window.matchMedia("(prefers-color-scheme: dark)");
+      var syncTheme = function () {
+        document.documentElement.classList.toggle("dark", mq.matches);
+      };
+      syncTheme();
+      mq.addEventListener("change", syncTheme);
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/vendor/basecoat.min.css" />
+  <link rel="stylesheet" href="/static/vendor/typeset.min.css" />
+  <link rel="stylesheet" href="/static/app.css?v={{ asset_v }}" />
+</head>
+<body>
+  <header class="hb-header">
+    <div class="hb-container hb-header-inner">
+      <a href="/" class="hb-brand" aria-label="HansBrief">
+        <img src="/assets/logo.png" alt="" width="24" height="24" />
+        <span>HansBrief</span>
+      </a>
+
+      <nav aria-label="主导航" class="hb-nav">
+        <a href="/" class="hb-nav-link {% if active_nav == 'edition' %}is-active{% endif %}"{% if active_nav == 'edition' %} aria-current="page"{% endif %}>日报</a>
+        <a href="/entries" class="hb-nav-link {% if active_nav == 'entries' %}is-active{% endif %}"{% if active_nav == 'entries' %} aria-current="page"{% endif %}>文章</a>
+        <a href="/feeds" class="hb-nav-link {% if active_nav == 'feeds' %}is-active{% endif %}"{% if active_nav == 'feeds' %} aria-current="page"{% endif %}>订阅</a>
+        <a href="/settings" class="hb-nav-link {% if active_nav == 'settings' %}is-active{% endif %}"{% if active_nav == 'settings' %} aria-current="page"{% endif %}>设置</a>
+      </nav>
+
+      <a href="/search" class="btn hb-header-action {% if active_nav == 'search' %}hb-icon-active{% endif %}" data-variant="ghost" data-size="icon-sm" aria-label="搜索"{% if active_nav == 'search' %} aria-current="page"{% endif %}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7"></circle>
+          <path d="m20 20-3.5-3.5"></path>
+        </svg>
+      </a>
+    </div>
+  </header>
+
+  <main class="hb-container hb-main">
+    {% block content %}{% endblock %}
+  </main>
+
+  <dialog id="hb-confirm-dialog" class="alert-dialog" aria-labelledby="hb-confirm-title">
+    <div>
+      <header>
+        <h2 id="hb-confirm-title">确认</h2>
+        <p id="hb-confirm-message"></p>
+      </header>
+      <footer>
+        <button type="button" class="btn" data-variant="outline" id="hb-confirm-cancel" data-confirm-answer="false">取消</button>
+        <button type="button" class="btn" id="hb-confirm-ok" data-confirm-answer="true">确认</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <ol id="toaster" class="toaster" role="list" aria-label="通知"></ol>
+
+  <script src="/static/vendor/basecoat.min.js" defer></script>
+  <script src="/static/vendor/select.min.js" defer></script>
+  <script src="/static/vendor/tabs.min.js" defer></script>
+  <script src="/static/vendor/toast.min.js" defer></script>
+  <script src="/static/app.js?v={{ asset_v }}" defer></script>
+</body>
+</html>

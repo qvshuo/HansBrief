@@ -1,21 +1,21 @@
 <p align="center">
-  <img src="assets/logo.png" alt="FluxHans logo" width="120">
+  <img src="assets/logo.png" alt="HansBrief logo" width="120">
 </p>
 
-# FluxHans
+# HansBrief
 
-翻译 Miniflux 未读条目为简体中文。
+个人 RSS 订阅与 AI 简体中文日报。
 
 ### 快速开始
 
 克隆项目：
 
 ```shell
-git clone https://github.com/qvshuo/FluxHans.git --depth=1
-cd FluxHans
+git clone https://github.com/qvshuo/HansBrief.git --depth=1
+cd HansBrief
 ```
 
-复制 Compose 示例文件，并根据实际情况修改 `docker-compose.yml` 中的环境变量：
+复制 Compose 示例文件：
 
 ```shell
 cp docker-compose.example.yml docker-compose.yml
@@ -26,6 +26,8 @@ cp docker-compose.example.yml docker-compose.yml
 ```shell
 docker compose up -d --build
 ```
+
+打开 `http://localhost:8000`，在「订阅」添加订阅源或导入 OPML，在「设置」填写模型信息后即可使用。
 
 查看日志：
 
@@ -38,21 +40,3 @@ docker compose logs -f
 ```shell
 docker compose build --no-cache
 ```
-
-### 环境变量
-
-| 变量                         | 必填 | 默认值    | 说明               |
-| -------------------------- | -- | ------ | ---------------- |
-| `MINIFLUX_BASE_URL`        | 是  | —      | Miniflux 服务器地址   |
-| `MINIFLUX_API_KEY`         | 是  | —      | Miniflux API Key |
-| `LLM_BASE_URL`             | 是  | —      | OpenAI 兼容 API 地址 |
-| `LLM_API_KEY`              | 是  | —      | LLM API Key      |
-| `LLM_MODEL`                | 是  | —      | 模型名称             |
-| `LLM_MAX_LENGTH`           | 否  | `8192` | 发送给 LLM 前的最大字符数  |
-| `LLM_TIMEOUT`              | 否  | `60`   | 请求超时秒数           |
-| `TITLE_TRANSLATE_PROMPT`   | 否  | 内置提示词  | 标题翻译提示词          |
-| `CONTENT_TRANSLATE_PROMPT` | 否  | 内置提示词  | 内容翻译提示词          |
-
-### 致谢
-
-本项目的灵感及初始代码来源于 [Qetesh/miniflux-ai](https://github.com/Qetesh/miniflux-ai)，默认翻译提示词来源于 [versun/rssbox](https://github.com/versun/rssbox)。

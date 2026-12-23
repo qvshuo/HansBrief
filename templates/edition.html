@@ -1,0 +1,246 @@
+{% extends "base.html" %}
+{% from "_macros.html" import bc_select, feed_source_links %}
+{% block content %}
+<article class="hb-stack-6">
+  <div class="hb-edition-head hb-stack-4">
+    <header class="hb-page-header-main">
+      <h1 class="hb-h1">
+        {% if edition and edition.title %}
+        {{ edition.title }}
+        {% elif edition %}
+        第 {{ edition.edition_no }} 期日报
+        {% else %}
+        日报
+        {% endif %}
+      </h1>
+      {% if edition %}
+      <div class="hb-meta hb-edition-meta">
+        <span class="hb-edition-date">{{ edition.created_at | local_date }}</span>
+        <span class="hb-edition-stats">
+          <span>第 {{ edition.edition_no }} 期</span>
+          <span class="hb-dot">约 {{ edition.estimated_minutes }} 分钟</span>
+        </span>
+      </div>
+      {% endif %}
+    </header>
+    {% if edition and edition.lead %}
+    <p class="hb-lead">{{ edition.lead }}</p>
+    {% endif %}
+    <div class="hb-edition-toolbar">
+      <div class="hb-issue-nav" aria-label="切换期次">
+        {% if prev_edition_id %}
+        <a href="/editions/{{ prev_edition_id }}" class="btn hb-issue-step" data-variant="outline" aria-label="上一期">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        </a>
+        {% else %}
+        <span class="btn hb-issue-step is-disabled" data-variant="outline" aria-label="上一期" aria-disabled="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        </span>
+        {% endif %}
+        {{ bc_select(
+          'hb-edition-select',
+          edition_options,
+          selected=(edition.id | string) if edition else '',
+          inline=true,
+          placeholder='暂无日报',
+          disabled=(edition_options | length == 0),
+          attrs='data-action="switch-edition"'
+        ) }}
+        {% if next_edition_id %}
+        <a href="/editions/{{ next_edition_id }}" class="btn hb-issue-step" data-variant="outline" aria-label="下一期">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+        </a>
+        {% else %}
+        <span class="btn hb-issue-step is-disabled" data-variant="outline" aria-label="下一期" aria-disabled="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+        </span>
+        {% endif %}
+      </div>
+
+      <button
+        type="button"
+        class="btn hb-btn-refresh"
+        {% if edition %}data-variant="outline"{% endif %}
+        data-action="generate-edition"
+        data-idle-label="{{ '更新日报' if edition else '生成日报' }}"
+        data-busy="{{ 'true' if status.state != 'idle' else 'false' }}"
+        {% if status.state != 'idle' %}disabled{% endif %}
+      >
+        <svg class="hb-spin-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+          <path d="M21 3v6h-6" />
+        </svg>
+        <span class="hb-btn-label">{% if status.state != 'idle' %}更新中{% elif edition %}更新日报{% else %}生成日报{% endif %}</span>
+      </button>
+    </div>
+  </div>
+
+  <section
+    id="hb-progress-strip"
+    class="hb-progress-strip {% if status.state == 'idle' and status.last_error %}is-error{% endif %}"
+    role="status"
+    aria-live="polite"
+    data-started-at="{{ status.started_at or '' }}"
+    {% if status.state == 'idle' and not status.last_error %}hidden{% endif %}
+  >
+    <div class="hb-progress-head">
+      <div class="hb-progress-label">
+        <span class="hb-progress-dot" aria-hidden="true"></span>
+        <span id="hb-progress-stage">{% if status.state != 'idle' %}{{ status.stage or '正在更新' }}{% elif status.last_error %}{{ status.last_error }}{% endif %}</span>
+      </div>
+      <div class="hb-progress-right">
+        <span id="hb-progress-elapsed" class="hb-tabular hb-caption hb-muted" {% if status.state == 'idle' %}hidden{% endif %}>0:00</span>
+        <div id="hb-progress-error-actions" class="hb-progress-actions" {% if not (status.state == 'idle' and status.last_error) %}hidden{% endif %}>
+          <button type="button" class="hb-inline-action" data-action="retry-edition">重试</button>
+          <button type="button" class="hb-inline-action" data-action="dismiss-status" aria-label="关闭">×</button>
+        </div>
+      </div>
+    </div>
+    <div
+      id="hb-progress-steps"
+      class="hb-progress-steps"
+      {% if status.state == 'idle' %}hidden{% endif %}
+    >
+      {% set step_labels = ['刷新', '精选', '全文', '撰写'] %}
+      {% for lbl in step_labels %}
+      <div class="hb-progress-step {% if status.step_index > loop.index %}is-done{% elif status.step_index == loop.index %}is-active{% endif %}" data-step-idx="{{ loop.index }}">
+        <span class="hb-progress-bar"></span>
+        <span class="hb-progress-step-name">{{ lbl }}</span>
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+
+  {% if not edition and (not has_feeds or not llm_ready) %}
+  <div class="hb-row">
+    {% if not has_feeds %}<a href="/feeds" class="btn">添加订阅</a>{% endif %}
+    {% if not llm_ready %}<a href="/settings" class="btn" data-variant="outline">前往设置</a>{% endif %}
+  </div>
+  {% elif edition and edition.groups %}
+
+  {% set show_toc = edition.item_count >= 4 %}
+  <div class="{% if show_toc %}hb-digest-layout{% endif %}">
+    {% if show_toc %}
+    <aside class="hb-toc-rail">
+      <details class="hb-toc" id="hb-digest-toc">
+        <summary>
+          <span>目录</span>
+          <svg class="hb-toc-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <div class="hb-toc-groups">
+          {% for group in edition.groups %}
+          <div>
+            <div class="hb-toc-group-title">{{ group.theme }}</div>
+            <ul>
+              {% for item in group["items"] %}
+              <li><a href="#item-{{ item.primary_entry_id }}">{{ item.title }}</a></li>
+              {% endfor %}
+            </ul>
+          </div>
+          {% endfor %}
+        </div>
+      </details>
+      <script>
+        if (window.matchMedia("(min-width: 1280px)").matches) {
+          document.getElementById("hb-digest-toc").open = true;
+        }
+      </script>
+    </aside>
+    {% endif %}
+
+    <div class="hb-digest-body">
+      {% for group in edition.groups %}
+      <section class="hb-stack-4">
+        <h2 class="hb-section-title">{{ group.theme }}</h2>
+        <div class="hb-feed-list">
+          {% for item in group["items"] %}
+          <article id="item-{{ item.primary_entry_id }}" class="hb-item hb-depth-{{ item.depth }}">
+            <div class="hb-stack-2">
+              <div class="hb-item-head">
+                <div class="hb-meta">
+                  {{ feed_source_links(item.sources, item.feed_titles) }}
+                </div>
+                <div class="hb-item-actions">
+                  <button type="button" class="hb-mute-btn" data-action="exclude-entry" data-entry-id="{{ item.primary_entry_id }}">不感兴趣</button>
+                </div>
+              </div>
+              <h3 class="hb-item-title"><a href="/entries/{{ item.primary_entry_id }}">{{ item.title }}</a></h3>
+            </div>
+
+            {% if item.delta_note %}
+            <p class="hb-delta">
+              <strong>{% if item.prior_edition_id %}<a href="/editions/{{ item.prior_edition_id }}">延续第 {{ item.prior_edition_no }} 期</a>{% else %}进展{% endif %}：</strong>{{ item.delta_note }}
+            </p>
+            {% endif %}
+
+            {% if item.summary %}
+            <div class="hb-summary {% if item.depth == 'pulse' %}hb-muted{% endif %}">
+              {% for para in item.summary | paragraphs %}
+              <p class="hb-prose">{{ para }}</p>
+              {% endfor %}
+            </div>
+            {% endif %}
+
+            {% if item.facts %}
+            <ul class="hb-facts-compact">
+              {% for f in item.facts %}
+              <li>
+                <span>{{ f.claim }}</span>
+                {% if f.source %}<span class="hb-muted hb-caption">{{ f.source }}</span>{% endif %}
+              </li>
+              {% endfor %}
+            </ul>
+            {% endif %}
+
+            {% if item.divergence %}
+            <p class="hb-divergence"><strong>报道分歧：</strong>{{ item.divergence }}</p>
+            {% endif %}
+
+            {% if item.sources and item.sources | length > 1 %}
+            {% set is_multi_feed = item.distinct_feed_count > 1 %}
+            <div class="hb-mini-timeline">
+              {% for src in item.sources[:3] %}
+              <div class="hb-mini-timeline-node {% if loop.first %}is-latest{% endif %}">
+                <span class="hb-tabular">{{ src.published_at | local_dt }}</span>
+                {% if is_multi_feed %}<span>{% if src.feed_id %}<a href="/entries?feed_id={{ src.feed_id }}" class="hb-source-link">{{ src.feed_title }}</a>{% else %}{{ src.feed_title }}{% endif %}</span>{% endif %}
+                {% if src.url %}
+                <a href="{{ src.url }}" target="_blank" rel="noopener noreferrer">{{ src.title }} ↗</a>
+                {% else %}
+                <span>{{ src.title }}</span>
+                {% endif %}
+              </div>
+              {% endfor %}
+              {% if item.sources | length > 3 %}
+              <details class="hb-timeline-more">
+                <summary class="hb-timeline-toggle">展开其余 {{ item.sources | length - 3 }} 篇</summary>
+                <div class="hb-timeline-extra">
+                  {% for src in item.sources[3:] %}
+                  <div class="hb-mini-timeline-node">
+                    <span class="hb-tabular">{{ src.published_at | local_dt }}</span>
+                    {% if is_multi_feed %}<span>{% if src.feed_id %}<a href="/entries?feed_id={{ src.feed_id }}" class="hb-source-link">{{ src.feed_title }}</a>{% else %}{{ src.feed_title }}{% endif %}</span>{% endif %}
+                    {% if src.url %}
+                    <a href="{{ src.url }}" target="_blank" rel="noopener noreferrer">{{ src.title }} ↗</a>
+                    {% else %}
+                    <span>{{ src.title }}</span>
+                    {% endif %}
+                  </div>
+                  {% endfor %}
+                </div>
+              </details>
+              {% endif %}
+            </div>
+            {% elif item.sources and item.sources[0].url %}
+            <div class="hb-item-footer hb-muted">
+              <a href="{{ item.sources[0].url }}" target="_blank" rel="noopener noreferrer" class="hb-source-link">原网页 ↗</a>
+            </div>
+            {% endif %}
+          </article>
+          {% endfor %}
+        </div>
+      </section>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+</article>
+{% endblock %}

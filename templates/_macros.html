@@ -1,0 +1,42 @@
+{% macro bc_select(id, options, selected="", name=None, attrs="", inline=false, placeholder="", disabled=false) %}
+{% set ns = namespace(label=placeholder) %}
+{% for val, label in options %}
+  {% if val == selected %}{% set ns.label = label %}{% endif %}
+{% endfor %}
+{% if not ns.label and options %}{% set ns.label = options[0][1] %}{% endif %}
+<div id="{{ id }}" class="select{% if inline %} hb-select-inline{% endif %}" {{ attrs | safe }}>
+  <button type="button" id="{{ id }}-trigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="{{ id }}-listbox"{% if disabled %} disabled{% endif %}>
+    <span>{{ ns.label }}</span>
+    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div id="{{ id }}-popover" data-popover aria-hidden="true">
+    <div role="listbox" id="{{ id }}-listbox" aria-orientation="vertical" aria-labelledby="{{ id }}-trigger">
+      {% for val, label in options %}
+      <div role="option" data-value="{{ val }}" {% if val == selected %}aria-selected="true"{% endif %}>{{ label }}</div>
+      {% endfor %}
+    </div>
+  </div>
+  <input type="hidden" name="{{ name or id }}" value="{{ selected }}" />
+</div>
+{% endmacro %}
+
+{% macro feed_source_links(sources, feed_titles) %}
+{% set ns = namespace(seen=[], pairs=[]) %}
+{% for src in sources or [] %}
+  {% set ft = (src.feed_title or "RSS") %}
+  {% if ft not in ns.seen %}
+    {% set ns.seen = ns.seen + [ft] %}
+    {% set ns.pairs = ns.pairs + [(src.feed_id, ft)] %}
+  {% endif %}
+{% endfor %}
+{% if ns.pairs %}
+<span class="hb-source-names" title="{{ ns.seen | join(' · ') }}">
+  {%- for fid, ft in ns.pairs -%}
+    {%- if not loop.first %} · {% endif -%}
+    {%- if fid %}<a href="/entries?feed_id={{ fid }}" class="hb-source-link">{{ ft }}</a>{% else %}{{ ft }}{% endif -%}
+  {%- endfor -%}
+</span>
+{% elif feed_titles %}
+<span class="hb-source-names" title="{{ feed_titles | join(' · ') }}">{{ feed_titles | join(' · ') }}</span>
+{% endif %}
+{% endmacro %}

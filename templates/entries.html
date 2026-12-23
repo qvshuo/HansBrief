@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="hb-stack-6">
+  <header class="hb-page-header">
+    <div class="hb-page-header-main">
+      <h1 class="hb-h1">文章</h1>
+      <div class="hb-meta">
+        <span>共 {{ total }} 篇</span>
+        {% if active_feed %}
+        <span class="hb-dot">{{ active_feed.title or active_feed.feed_url }}</span>
+        <span class="hb-dot"><a href="/entries" class="hb-source-link">查看全部</a></span>
+        {% endif %}
+      </div>
+    </div>
+  </header>
+
+  {% if entries %}
+  <div class="hb-list">
+    {% for e in entries %}
+    <article class="hb-list-row">
+      <div class="hb-meta">
+        <span><a href="/entries?feed_id={{ e.feed_id }}" class="hb-source-link">{{ e.feed_title or "RSS" }}</a></span>
+        <span class="hb-dot">{{ e.published_at | local_dt }}</span>
+        {% if e.briefed_edition_id and e.edition_no %}
+        <span class="hb-dot"><a href="/editions/{{ e.briefed_edition_id }}" class="hb-source-link">第 {{ e.edition_no }} 期日报</a></span>
+        {% endif %}
+      </div>
+      <h2 class="hb-list-title"><a href="/entries/{{ e.id }}">{{ e.zh_title or e.raw_title }}</a></h2>
+      {% if e.excerpt %}<p class="hb-excerpt">{{ e.excerpt }}</p>{% endif %}
+      {% if e.url %}<a href="{{ e.url }}" target="_blank" rel="noopener noreferrer" class="hb-muted hb-small hb-source-link">原网页 ↗</a>{% endif %}
+    </article>
+    {% endfor %}
+  </div>
+
+  {% if total_pages > 1 %}
+  {% set feed_qs = '&feed_id=' ~ active_feed.feed_id if active_feed else '' %}
+  <nav class="hb-pager" aria-label="分页">
+    {% if page > 1 %}
+    <a href="/entries?page={{ page - 1 }}{{ feed_qs }}" class="btn" data-variant="outline" data-size="sm">上一页</a>
+    {% else %}
+    <span></span>
+    {% endif %}
+    <span class="hb-meta">第 {{ page }} / {{ total_pages }} 页</span>
+    {% if page < total_pages %}
+    <a href="/entries?page={{ page + 1 }}{{ feed_qs }}" class="btn" data-variant="outline" data-size="sm">下一页</a>
+    {% else %}
+    <span></span>
+    {% endif %}
+  </nav>
+  {% endif %}
+  {% endif %}
+</div>
+{% endblock %}

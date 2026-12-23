@@ -1,0 +1,552 @@
+from __future__ import annotations
+
+import json
+import threading
+import time
+from datetime import datetime, timezone
+
+import httpx
+
+from hansbrief.actions import translate_entry_full
+from hansbrief.config import AppConfig, load_config, save_config, update_config
+from hansbrief.db import Database
+from hansbrief.llm import LLMClient
+from hansbrief.prompts import PromptLoader
+from hansbrief.sync import add_feed, sync_feeds
+from hansbrief.text_utils import detect_language
+
+
+def test_initial_cold_start_dedup_and_idempotency(tmp_db: Database) -> None:
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Eng Feed</title><link>https://eng.example/</link>
+      <item><guid>1</guid><title>Post One</title><link>https://eng.example/1</link><pubDate>Mon, 21 Dec 2026 10:00:00 GMT</pubDate><description>这是一篇中文测试文章，包含足够多的汉字内容用于检测中文识别。</description></item>
+      <item><guid>2</guid><title>Post Two</title><link>https://eng.example/2</link><pubDate>Mon, 21 Dec 2026 09:00:00 GMT</pubDate><description>Body 2</description></item>
+      <item><guid>3</guid><title>Post Three</title><link>https://eng.example/3</link><pubDate>Mon, 21 Dec 2026 08:00:00 GMT</pubDate><description>Body 3</description></item>
+      <item><guid>4</guid><title>Post One Dup</title><link>https://eng.example/1?utm_source=x</link><pubDate>Mon, 21 Dec 2026 07:00:00 GMT</pubDate><description>Body 1 dup</description></item>
+    </channel></rss>"""
+
+    add_feed(tmp_db, feed_url="https://eng.example/rss.xml")
+    now = datetime(2026, 12, 22, 0, 0, tzinfo=timezone.utc)
+    transport = httpx.MockTransport(
+        lambda _r: httpx.Response(200, content=rss_xml.encode("utf-8"), headers={"content-type": "application/rss+xml"})
+    )
+    res1 = sync_feeds(
+        tmp_db,
+        now=now,
+        transport=transport,
+        max_entries_initial=2,
+        initial_lookback_hours=48,
+    )
+    assert res1.inserted == 2
+    assert res1.seeded_skipped == 2
+    with tmp_db.read() as conn:
+        pool_cnt = conn.execute(
+            "SELECT COUNT(*) AS c FROM entries WHERE status = 'inbox'"
+        ).fetchone()["c"]
+        entry_cnt = conn.execute("SELECT COUNT(*) AS c FROM entries").fetchone()["c"]
+        seen_uids = {
+            r["entry_uid"] for r in conn.execute("SELECT entry_uid FROM seen_uids").fetchall()
+        }
+        zh_row = conn.execute(
+            "SELECT language, zh_full_translation FROM entries WHERE entry_uid = '1'"
+        ).fetchone()
+    assert pool_cnt == 2
+    assert entry_cnt == 2
+    assert seen_uids == {"3", "4"}
+    assert zh_row["language"] == "zh" and zh_row["zh_full_translation"] == ""
+
+    res2 = sync_feeds(
+        tmp_db,
+        force=True,
+        now=now,
+        transport=transport,
+        max_entries_initial=2,
+        initial_lookback_hours=48,
+    )
+    assert res2.inserted == 0
+    assert res2.seeded_skipped == 0
+
+
+def test_per_feed_error_backoff_and_isolation(tmp_db: Database) -> None:
+    add_feed(tmp_db, feed_url="https://bad.example/rss.xml")
+    add_feed(tmp_db, feed_url="https://good.example/rss.xml")
+    good_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Good</title><link>https://good.example/</link>
+      <item><guid>g1</guid><title>Good News</title><link>https://good.example/1</link><pubDate>Mon, 21 Dec 2026 10:00:00 GMT</pubDate><description>Fresh content</description></item>
+    </channel></rss>"""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "bad.example" in str(req.url):
+            return httpx.Response(500, text="boom")
+        return httpx.Response(200, content=good_xml.encode("utf-8"), headers={"content-type": "application/rss+xml"})
+
+    res = sync_feeds(
+        tmp_db,
+        now=datetime(2026, 12, 22, 0, 0, tzinfo=timezone.utc),
+        transport=httpx.MockTransport(handler),
+    )
+    assert res.feeds_failed == 1
+    assert res.feeds_succeeded == 1
+    assert res.inserted == 1
+
+
+def test_detect_language_traditional_and_translate_zh_hant(tmp_db: Database, app_config: AppConfig) -> None:
+    assert detect_language("Linux 内核发布", "这是一篇关于软件开发与人工智能系统的简体中文报道，内容详实。") == "zh"
+    assert detect_language("軟體開發趨勢", "這是一個關於軟體開發與人工智慧的測試報導，涵蓋伺服器與網路效能優化。") == "zh-Hant"
+    assert detect_language("日本語のニュース", "これは日本語のテスト記事です。新しいソフトウェアとハードウェアについて詳しく解説します。") == "other"
+
+    with tmp_db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO feeds (feed_id, feed_url, title, created_at, last_seen_at) VALUES (1, 'https://tw.example/rss', 'TW Feed', '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')"
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO entries (
+                feed_id, entry_uid, feed_title, url, canonical_url,
+                raw_title, raw_content_html, plain_text, content_hash,
+                language, fulltext_status, zh_title, published_at, fetched_at
+            ) VALUES (
+                1, 'hant-1', 'TW Feed', 'https://tw.example/1', 'https://tw.example/1',
+                '軟體開發與網路優化', '<p>這是一個關於軟體開發與人工智慧的測試報導，涵蓋伺服器與網路效能優化。</p>',
+                '這是一個關於軟體開發與人工智慧的測試報導，涵蓋伺服器與網路效能優化。', 'hhant',
+                'zh-Hant', 'none', '', '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z'
+            )
+            """
+        )
+        eid = int(cur.lastrowid)
+
+    calls: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        user_msg = body["messages"][1]["content"]
+        calls.append(user_msg)
+        content = "软件开发与网络优化" if "<p>" not in user_msg else "<p>这是一个关于软件开发与人工智能的测试报道，涵盖服务器与网络性能优化。</p>"
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": content}, "finish_reason": "stop"}]},
+        )
+
+    llm = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(handler))
+    res = translate_entry_full(tmp_db, app_config, llm, PromptLoader(), eid)
+    llm.close()
+
+    assert res["source"] == "llm"
+    assert res["zh_title"] == "软件开发与网络优化"
+    assert "服务器与网络性能优化" in res["safe_translation_html"]
+    assert len(calls) == 2
+
+
+def test_feed_fulltext_flag_controls_sync_scraping(tmp_db: Database) -> None:
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>FT Feed</title><link>https://ft.example/</link>
+      <item><guid>ft-1</guid><title>Short Story</title><link>https://ft.example/1</link><pubDate>Mon, 21 Dec 2026 10:00:00 GMT</pubDate><description>Short teaser.</description></item>
+    </channel></rss>"""
+    article_html = (
+        "<html><body><article><h1>Short Story</h1>"
+        + "".join(
+            f"<p>Paragraph {i}: Detailed fulltext content verified across multiple clusters.</p>"
+            for i in range(10)
+        )
+        + "</article></body></html>"
+    )
+    rss_transport = httpx.MockTransport(
+        lambda _r: httpx.Response(200, content=rss_xml.encode("utf-8"), headers={"content-type": "application/rss+xml"})
+    )
+    scraped: list[str] = []
+
+    def ft_handler(req: httpx.Request) -> httpx.Response:
+        scraped.append(str(req.url))
+        return httpx.Response(200, text=article_html, headers={"content-type": "text/html"})
+
+    ft_transport = httpx.MockTransport(ft_handler)
+    now = datetime(2026, 12, 22, 0, 0, tzinfo=timezone.utc)
+
+    add_feed(tmp_db, feed_url="https://ft.example/off.xml", fetch_fulltext=False)
+    sync_feeds(tmp_db, now=now, transport=rss_transport, fulltext_transport=ft_transport)
+    assert scraped == []
+
+    add_feed(tmp_db, feed_url="https://ft.example/on.xml", fetch_fulltext=True)
+    rss_on_xml = (
+        rss_xml.replace("ft-1", "ft-2")
+        .replace("https://ft.example/1", "https://ft.example/2")
+        .replace("Short Story", "Fulltext Enabled Story")
+        .replace("Short teaser.", "Another teaser paragraph.")
+    )
+    rss_on_transport = httpx.MockTransport(
+        lambda _r: httpx.Response(200, content=rss_on_xml.encode("utf-8"), headers={"content-type": "application/rss+xml"})
+    )
+    sync_feeds(tmp_db, now=now, transport=rss_on_transport, fulltext_transport=ft_transport)
+    assert scraped == ["https://ft.example/2"]
+    with tmp_db.read() as conn:
+        statuses = {
+            r["entry_uid"]: r["fulltext_status"]
+            for r in conn.execute("SELECT entry_uid, fulltext_status FROM entries").fetchall()
+        }
+    assert statuses == {"ft-1": "none", "ft-2": "fetched"}
+
+
+def test_single_flight_translate_and_atomic_update_config(
+    tmp_db: Database, app_config: AppConfig, tmp_path
+) -> None:
+    with tmp_db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO feeds (feed_id, feed_url, title, created_at, last_seen_at) VALUES (1, 'https://sf.example/rss', 'SF', '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')"
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO entries (
+                feed_id, entry_uid, feed_title, url, canonical_url,
+                raw_title, raw_content_html, plain_text, content_hash,
+                language, fulltext_status, zh_title, published_at, fetched_at
+            ) VALUES (
+                1, 'sf-1', 'SF', 'https://sf.example/1', 'https://sf.example/1',
+                'Parallel Translation Test', '<p>Original English article paragraph for deduplication.</p>',
+                'Original English article paragraph for deduplication.', 'hsf1',
+                'other', 'none', '', '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z'
+            )
+            """
+        )
+        eid = int(cur.lastrowid)
+
+    call_count = 0
+    count_lock = threading.Lock()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        with count_lock:
+            call_count += 1
+        time.sleep(0.08)
+        body = json.loads(req.content.decode("utf-8"))
+        user_msg = body["messages"][1]["content"]
+        content = "并发翻译测试" if "<p>" not in user_msg else "<p>用于去重的英文测试段落。</p>"
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": content}, "finish_reason": "stop"}]},
+        )
+
+    prompts = PromptLoader()
+    results: list[dict] = []
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        llm = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(handler))
+        try:
+            results.append(translate_entry_full(tmp_db, app_config, llm, prompts, eid))
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            llm.close()
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert errors == []
+    assert len(results) == 2
+    assert call_count == 2
+    assert results[0]["zh_title"] == results[1]["zh_title"] == "并发翻译测试"
+
+    cfg_path = tmp_path / "cfg.json"
+    save_config(app_config, cfg_path)
+    before = load_config(cfg_path)
+    assert before.editorial.excludes == []
+    after = update_config(lambda c: c.editorial.excludes.append("推广内容"), cfg_path)
+    assert before.editorial.excludes == []
+    assert after.editorial.excludes == ["推广内容"]
+    assert load_config(cfg_path).editorial.excludes == ["推广内容"]
+
+
+def test_legacy_v5_database_migration(tmp_path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+        INSERT INTO schema_migrations VALUES (5, '2026-12-20T00:00:00Z');
+        CREATE TABLE sync_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            last_sync_at TEXT,
+            last_feeds_checked INTEGER NOT NULL DEFAULT 0,
+            last_feeds_failed INTEGER NOT NULL DEFAULT 0,
+            last_inserted INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO sync_state VALUES (1, '2026-12-22T01:00:00Z', 1, 0, 3, '', '2026-12-22T01:00:00Z');
+        CREATE TABLE feeds (
+            feed_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            feed_url TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL DEFAULT '',
+            site_url TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            fetch_fulltext INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            etag TEXT NOT NULL DEFAULT '',
+            last_modified TEXT NOT NULL DEFAULT '',
+            last_checked_at TEXT,
+            next_check_at TEXT,
+            consecutive_errors INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
+            total_entries INTEGER NOT NULL DEFAULT 0,
+            selected_entries INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL
+        );
+        INSERT INTO feeds (feed_id, feed_url, title, category, total_entries, selected_entries, created_at, last_seen_at)
+        VALUES (1, 'https://legacy.example/rss', 'Legacy', 'Tech', 2, 1, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z');
+        CREATE TABLE editions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            edition_no INTEGER NOT NULL UNIQUE,
+            published_date TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            lead TEXT NOT NULL DEFAULT '',
+            snapshot_json TEXT NOT NULL,
+            item_count INTEGER NOT NULL DEFAULT 0,
+            estimated_minutes INTEGER NOT NULL DEFAULT 0,
+            pool_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO editions VALUES (1, 1, '2026-12-22', '旧期日报', '导语', '{}', 1, 1, 2, '2026-12-22T00:00:00Z');
+        CREATE TABLE entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            feed_id INTEGER NOT NULL REFERENCES feeds(feed_id) ON DELETE CASCADE,
+            entry_uid TEXT NOT NULL,
+            feed_title TEXT NOT NULL DEFAULT '',
+            feed_site_url TEXT NOT NULL DEFAULT '',
+            author TEXT NOT NULL DEFAULT '',
+            url TEXT NOT NULL DEFAULT '',
+            canonical_url TEXT NOT NULL DEFAULT '',
+            raw_title TEXT NOT NULL DEFAULT '',
+            raw_content_html TEXT NOT NULL DEFAULT '',
+            plain_text TEXT NOT NULL DEFAULT '',
+            content_hash TEXT NOT NULL DEFAULT '',
+            language TEXT NOT NULL DEFAULT 'unknown',
+            fulltext_status TEXT NOT NULL DEFAULT 'none',
+            fulltext_fetched_at TEXT,
+            zh_title TEXT NOT NULL DEFAULT '',
+            zh_full_translation TEXT NOT NULL DEFAULT '',
+            zh_full_translation_source TEXT NOT NULL DEFAULT '',
+            briefed_edition_id INTEGER REFERENCES editions(id) ON DELETE SET NULL,
+            discarded INTEGER NOT NULL DEFAULT 0,
+            published_at TEXT NOT NULL,
+            fetched_at TEXT NOT NULL,
+            raw_meta_json TEXT NOT NULL DEFAULT '{}',
+            UNIQUE(feed_id, entry_uid)
+        );
+        CREATE INDEX idx_entries_pool ON entries(briefed_edition_id, discarded, published_at DESC);
+        INSERT INTO entries (feed_id, entry_uid, raw_title, briefed_edition_id, discarded, published_at, fetched_at, raw_meta_json)
+        VALUES
+            (1, 'u-briefed', 'Briefed', 1, 0, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z', '{}'),
+            (1, 'u-archived', 'Archived', NULL, 1, '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z', '{}'),
+            (1, 'u-inbox', 'Inbox', NULL, 0, '2026-12-22T02:00:00Z', '2026-12-22T02:00:00Z', '{}'),
+            (1, 'u-skip', 'Skipped Dup', NULL, 1, '2026-12-22T01:00:00Z', '2026-12-22T01:00:00Z', '{"skip_reason": "dup"}');
+        CREATE VIRTUAL TABLE search_index USING fts5(doc_type UNINDEXED, doc_id UNINDEXED, title_tokens, body_tokens, meta_tokens, tokenize='unicode61');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(db_path)
+    db.initialize()
+    with db.read() as c:
+        tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert "schema_migrations" not in tables
+        assert "seen_uids" in tables
+        statuses = {r["entry_uid"]: r["status"] for r in c.execute("SELECT entry_uid, status FROM entries").fetchall()}
+        assert statuses == {"u-briefed": "briefed", "u-archived": "archived", "u-inbox": "inbox"}
+        seen = {r["entry_uid"] for r in c.execute("SELECT entry_uid FROM seen_uids").fetchall()}
+        assert seen == {"u-skip"}
+        feed_cols = {r["name"] for r in c.execute("PRAGMA table_info(feeds)").fetchall()}
+        assert not ({"category", "total_entries", "selected_entries"} & feed_cols)
+        ed_cols = {r["name"] for r in c.execute("PRAGMA table_info(editions)").fetchall()}
+        assert "published_date" not in ed_cols
+        sync_cols = {r["name"] for r in c.execute("PRAGMA table_info(sync_state)").fetchall()}
+        assert sync_cols == {"id", "last_sync_at"}
+        assert c.execute("SELECT last_sync_at FROM sync_state WHERE id = 1").fetchone()[0] == "2026-12-22T01:00:00Z"
+    db.close()
+
+
+def test_translate_concurrency_policy_parallel_chunks_and_prompt_cache(
+    tmp_db: Database, app_config: AppConfig, tmp_path
+) -> None:
+    assert app_config.llm.translate_concurrency() == (1, 1)
+    dedicated = app_config.model_copy(deep=True)
+    dedicated.llm.translate.base_url = "https://tr.example/v1"
+    dedicated.llm.translate.model = "tr-model"
+    dedicated.llm.translate.api_key = "tr-key"
+    assert dedicated.llm.translate_concurrency() == (4, 2)
+
+    long_html = "".join(
+        f"<p>Block {i}: " + ("Detailed engineering sentence. " * 60) + "</p>"
+        for i in range(4)
+    )
+    with tmp_db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO feeds (feed_id, feed_url, title, created_at, last_seen_at) VALUES (1, 'https://p.example/rss', 'P', '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')"
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO entries (
+                feed_id, entry_uid, feed_title, url, canonical_url,
+                raw_title, raw_content_html, plain_text, content_hash,
+                language, fulltext_status, zh_title, published_at, fetched_at
+            ) VALUES (
+                1, 'par-1', 'P', 'https://p.example/1', 'https://p.example/1',
+                'Parallel Blocks', ?, 'plain text', 'hpar1',
+                'other', 'none', '', '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z'
+            )
+            """,
+            (long_html,),
+        )
+        eid = int(cur.lastrowid)
+
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            if active > max_active:
+                max_active = active
+        try:
+            time.sleep(0.05)
+            user_msg = json.loads(req.content.decode("utf-8"))["messages"][1]["content"]
+            if "Block " in user_msg:
+                idx = user_msg.split("Block ", 1)[1].split(":", 1)[0]
+                out = f"<p>块 {idx}</p>"
+            else:
+                out = "并行块翻译"
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": out}, "finish_reason": "stop"}]},
+            )
+        finally:
+            with lock:
+                active -= 1
+
+    llm = LLMClient(tmp_db, dedicated, transport=httpx.MockTransport(handler))
+    try:
+        res = translate_entry_full(tmp_db, dedicated, llm, PromptLoader(), eid)
+    finally:
+        llm.close()
+    assert res["zh_title"] == "并行块翻译"
+    assert res["safe_translation_html"].index("块 0") < res["safe_translation_html"].index("块 1") < res["safe_translation_html"].index("块 2") < res["safe_translation_html"].index("块 3")
+    assert max_active >= 2
+
+    pdir = tmp_path / "prompts"
+    pdir.mkdir()
+    pfile = pdir / "translate_title.md"
+    pfile.write_text("<!-- version: v1 -->\nHello", encoding="utf-8")
+    loader = PromptLoader(pdir)
+    first = loader.get("translate_title")
+    second = loader.get("translate_title")
+    assert first is second and first.version == "v1"
+
+
+def test_sync_preserves_relative_rss_images(tmp_db: Database) -> None:
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Img Feed</title><link>https://img.example/</link>
+      <item>
+        <guid>img-1</guid>
+        <title>Relative Image</title>
+        <link>https://img.example/posts/1</link>
+        <pubDate>Mon, 21 Dec 2026 10:00:00 GMT</pubDate>
+        <description><![CDATA[<p>Body</p><img src="/assets/photo.png" alt="photo" />]]></description>
+      </item>
+    </channel></rss>"""
+    add_feed(tmp_db, feed_url="https://img.example/rss.xml")
+    transport = httpx.MockTransport(
+        lambda _r: httpx.Response(200, content=rss_xml.encode("utf-8"), headers={"content-type": "application/rss+xml"})
+    )
+    sync_feeds(tmp_db, now=datetime(2026, 12, 22, 0, 0, tzinfo=timezone.utc), transport=transport)
+    with tmp_db.read() as conn:
+        html_val = conn.execute("SELECT raw_content_html FROM entries WHERE entry_uid = 'img-1'").fetchone()[0]
+    assert 'src="https://img.example/assets/photo.png"' in html_val
+
+
+def test_db_read_pool_bounded_and_translation_truncation_bisects(
+    tmp_db: Database, app_config: AppConfig
+) -> None:
+    def reader() -> None:
+        with tmp_db.read() as conn:
+            conn.execute("SELECT 1").fetchone()
+
+    threads = [threading.Thread(target=reader) for _ in range(25)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert tmp_db._read_pool.qsize() <= 16
+
+    with tmp_db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO feeds (feed_id, feed_url, title, created_at, last_seen_at) VALUES (1, 'https://tr.example/rss', 'TR', '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')"
+        )
+        cur_zh = conn.execute(
+            """
+            INSERT INTO entries (
+                feed_id, entry_uid, feed_title, url, canonical_url,
+                raw_title, raw_content_html, plain_text, content_hash,
+                language, fulltext_status, zh_title, published_at, fetched_at
+            ) VALUES (
+                1, 'reclass-zh', 'TR', 'https://tr.example/zh', 'https://tr.example/zh',
+                '简体中文标题', '<p>这是一段纯简体中文正文内容，足够长以被识别为简体中文。</p>',
+                '这是一段纯简体中文正文内容，足够长以被识别为简体中文。', 'hreclass',
+                'other', 'none', '', '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z'
+            )
+            """
+        )
+        zh_id = int(cur_zh.lastrowid)
+        cur_bi = conn.execute(
+            """
+            INSERT INTO entries (
+                feed_id, entry_uid, feed_title, url, canonical_url,
+                raw_title, raw_content_html, plain_text, content_hash,
+                language, fulltext_status, zh_title, published_at, fetched_at
+            ) VALUES (
+                1, 'bisect-1', 'TR', 'https://tr.example/bi', 'https://tr.example/bi',
+                'Bisect', '<p>First paragraph.</p><p>Second paragraph.</p>',
+                'First paragraph.\n\nSecond paragraph.', 'hbi1',
+                'other', 'none', '二分测试', '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z'
+            )
+            """
+        )
+        bi_id = int(cur_bi.lastrowid)
+
+    llm_zh = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(lambda _r: httpx.Response(500)))
+    res_zh = translate_entry_full(tmp_db, app_config, llm_zh, PromptLoader(), zh_id)
+    llm_zh.close()
+    assert res_zh["source"] == "original_zh"
+    with tmp_db.read() as conn:
+        assert conn.execute("SELECT language FROM entries WHERE id = ?", (zh_id,)).fetchone()[0] == "zh"
+
+    calls: list[str] = []
+
+    def bisect_handler(req: httpx.Request) -> httpx.Response:
+        user_msg = json.loads(req.content.decode("utf-8"))["messages"][1]["content"]
+        calls.append(user_msg)
+        if "First paragraph." in user_msg and "Second paragraph." in user_msg:
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "<p>第一段截断"}, "finish_reason": "length"}]},
+            )
+        translated = "<p>第一段</p>" if "First" in user_msg else "<p>第二段</p>"
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": translated}, "finish_reason": "stop"}]},
+        )
+
+    llm_bi = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(bisect_handler))
+    res_bi = translate_entry_full(tmp_db, app_config, llm_bi, PromptLoader(), bi_id)
+    llm_bi.close()
+    assert len(calls) == 3
+    assert "<p>第一段</p>" in res_bi["safe_translation_html"]
+    assert "<p>第二段</p>" in res_bi["safe_translation_html"]

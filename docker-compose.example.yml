@@ -1,15 +1,10 @@
 services:
-  fluxhans:
-    container_name: fluxhans
+  hansbrief:
+    container_name: hansbrief
     build: .
     restart: unless-stopped
-    environment:
-      MINIFLUX_BASE_URL: "https://your.miniflux.server"
-      MINIFLUX_API_KEY: "your_miniflux_api_key"
-      LLM_BASE_URL: "https://api.openai.com/v1"
-      LLM_API_KEY: "sk-your_openai_api_key"
-      LLM_MODEL: "gpt-4.1-mini"
-      # LLM_MAX_LENGTH: "8192"
-      # LLM_TIMEOUT: "60"
-      # TITLE_TRANSLATE_PROMPT: "your custom title prompt"
-      # CONTENT_TRANSLATE_PROMPT: "your custom content prompt"
+    stop_grace_period: 30s
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data

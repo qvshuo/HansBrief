@@ -1,0 +1,188 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="hb-stack-6">
+  <header class="hb-page-header">
+    <div class="hb-page-header-main">
+      <h1 class="hb-h1">订阅</h1>
+      {% if total_feeds %}
+      <div class="hb-meta">
+        <span>共 {{ total_feeds }} 个</span>
+        {% if disabled_count %}<span class="hb-dot">已暂停 {{ disabled_count }}</span>{% endif %}
+        {% if error_count %}<span class="hb-dot hb-danger">{{ error_count }} 个异常</span>{% endif %}
+        {% if sync_state.last_sync_at %}<span class="hb-dot">上次刷新 {{ sync_state.last_sync_at | local_dt }}</span>{% endif %}
+      </div>
+      {% endif %}
+    </div>
+    <div class="hb-row">
+      <button type="button" class="btn hb-btn-refresh" data-variant="outline" id="btn-sync-all-feeds" data-busy="{{ 'true' if syncing else 'false' }}" {% if syncing %}disabled{% endif %}>
+        <svg class="hb-spin-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+          <path d="M21 3v6h-6" />
+        </svg>
+        <span class="hb-btn-label">{{ '刷新中…' if syncing else '刷新全部' }}</span>
+      </button>
+      <button type="button" class="btn" data-variant="outline" data-open-dialog="hb-opml-dialog">导入</button>
+      <a href="/api/feeds/opml" class="btn" data-variant="outline">导出</a>
+      <button type="button" class="btn" data-open-dialog="hb-add-feed-dialog">添加订阅</button>
+    </div>
+  </header>
+
+  {% if feeds %}
+  <div class="table-container">
+    <table class="table hb-table-flush">
+      <thead>
+        <tr>
+          <th>订阅</th>
+          <th>文章</th>
+          <th>获取全文</th>
+          <th>启用</th>
+          <th class="hb-align-right">操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for f in feeds %}
+        <tr data-feed-row="{{ f.feed_id }}" data-enabled="{{ 'true' if f.enabled else 'false' }}">
+          <td class="hb-cell-wrap">
+            <div class="hb-stack-1">
+              <div class="hb-feed-name hb-row hb-row-tight">
+                <a href="/entries?feed_id={{ f.feed_id }}" class="hb-source-link">{{ f.title or f.feed_url }}</a>
+                {% if f.site_url %}
+                <a href="{{ f.site_url }}" target="_blank" rel="noopener noreferrer" class="hb-muted hb-caption hb-source-link" aria-label="打开 {{ f.title or f.feed_url }} 网站">↗</a>
+                {% endif %}
+              </div>
+              <div class="hb-muted hb-caption hb-break">{{ f.feed_url }}</div>
+              {% if f.last_error %}
+              <div class="hb-danger hb-caption" title="{{ f.last_error | e }}">刷新异常（{{ f.consecutive_errors }} 次）：{{ f.last_error[:90] }}</div>
+              {% endif %}
+            </div>
+          </td>
+          <td class="hb-muted hb-tabular"><a href="/entries?feed_id={{ f.feed_id }}" class="hb-source-link">{{ f.entry_count }} 篇</a></td>
+          <td data-label="获取全文">
+            <input type="checkbox" role="switch" class="input" data-action="feed-fulltext" data-feed-id="{{ f.feed_id }}" {% if f.fetch_fulltext %}checked{% endif %} aria-label="获取全文 {{ f.title or f.feed_url }}" />
+          </td>
+          <td data-label="启用">
+            <input type="checkbox" role="switch" class="input" data-action="feed-enabled" data-feed-id="{{ f.feed_id }}" {% if f.enabled %}checked{% endif %} aria-label="启用 {{ f.title or f.feed_url }}" />
+          </td>
+          <td class="hb-align-right">
+            <div class="hb-row hb-row-tight hb-row-end hb-row-actions">
+              <button type="button" class="btn" data-variant="ghost" data-size="sm" data-action="sync-feed" data-feed-id="{{ f.feed_id }}">刷新</button>
+              <button
+                type="button"
+                class="btn"
+                data-variant="ghost"
+                data-size="sm"
+                data-action="edit-feed"
+                data-feed-id="{{ f.feed_id }}"
+                data-feed-title="{{ (f.title or '') | e }}"
+                data-feed-url="{{ f.feed_url | e }}"
+                data-feed-site-url="{{ (f.site_url or '') | e }}"
+              >编辑</button>
+              <button type="button" class="btn hb-danger" data-variant="ghost" data-size="sm" data-action="delete-feed" data-feed-id="{{ f.feed_id }}" data-feed-title="{{ (f.title or f.feed_url) | e }}">删除</button>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+
+<dialog id="hb-add-feed-dialog" class="dialog" aria-labelledby="hb-add-feed-title">
+  <div>
+    <header>
+      <h2 id="hb-add-feed-title">添加订阅</h2>
+    </header>
+    <section class="hb-stack-4">
+      <form id="add-feed-form" class="hb-stack-4">
+        <label class="hb-field">
+          <span class="label">订阅链接</span>
+          <input id="feed-add-url" type="url" required class="input" placeholder="https://example.com" />
+        </label>
+        <div id="feed-discover-results" class="hb-stack-2" hidden></div>
+      </form>
+    </section>
+    <footer class="hb-dialog-footer-split">
+      <button id="btn-discover-feed" type="button" class="btn" data-variant="ghost">查找</button>
+      <div class="hb-row">
+        <button type="button" class="btn" data-variant="outline" data-close-dialog="hb-add-feed-dialog">取消</button>
+        <button type="submit" form="add-feed-form" class="btn">添加</button>
+      </div>
+    </footer>
+    <button type="button" aria-label="关闭" data-close-dialog="hb-add-feed-dialog">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+</dialog>
+
+<dialog id="hb-edit-feed-dialog" class="dialog" aria-labelledby="hb-edit-feed-title">
+  <div>
+    <header>
+      <h2 id="hb-edit-feed-title">编辑订阅</h2>
+    </header>
+    <section class="hb-stack-4">
+      <form id="edit-feed-form" class="hb-stack-4">
+        <input id="feed-edit-id" type="hidden" />
+        <label class="hb-field">
+          <span class="label">名称</span>
+          <input id="feed-edit-title" type="text" class="input" placeholder="订阅名称" />
+        </label>
+        <label class="hb-field">
+          <span class="label">订阅链接</span>
+          <input id="feed-edit-url" type="url" required class="input" placeholder="https://example.com/feed.xml" />
+        </label>
+        <label class="hb-field">
+          <span class="label">网站主页</span>
+          <input id="feed-edit-site-url" type="url" class="input" placeholder="https://example.com" />
+        </label>
+      </form>
+    </section>
+    <footer>
+      <button type="button" class="btn" data-variant="outline" data-close-dialog="hb-edit-feed-dialog">取消</button>
+      <button type="submit" form="edit-feed-form" class="btn">保存</button>
+    </footer>
+    <button type="button" aria-label="关闭" data-close-dialog="hb-edit-feed-dialog">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+</dialog>
+
+<dialog id="hb-opml-dialog" class="dialog" aria-labelledby="hb-opml-title">
+  <div>
+    <header>
+      <h2 id="hb-opml-title">导入 OPML</h2>
+    </header>
+    <section class="hb-stack-4">
+      <div class="tabs" id="opml-tabs">
+        <nav role="tablist" aria-orientation="horizontal">
+          <button type="button" role="tab" id="opml-tab-file" aria-controls="opml-panel-file" aria-selected="true" tabindex="0">上传文件</button>
+          <button type="button" role="tab" id="opml-tab-paste" aria-controls="opml-panel-paste" aria-selected="false" tabindex="-1">粘贴内容</button>
+        </nav>
+        <div role="tabpanel" id="opml-panel-file" aria-labelledby="opml-tab-file" class="hb-panel-sm hb-stack-4">
+          <label class="hb-dropzone" id="hb-opml-dropzone" for="opml-file-input">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="17 8 12 3 7 8"></polyline>
+              <line x1="12" x2="12" y1="3" y2="15"></line>
+            </svg>
+            <span id="hb-opml-file-label">将 OPML 文件拖放到此处，或点击选择</span>
+            <input id="opml-file-input" type="file" accept=".opml,.xml,text/xml,application/xml" class="hb-sr-only" />
+          </label>
+          <div class="hb-row hb-row-end">
+            <button id="btn-import-opml-file" type="button" class="btn">导入</button>
+          </div>
+        </div>
+        <div role="tabpanel" id="opml-panel-paste" aria-labelledby="opml-tab-paste" hidden class="hb-panel-sm hb-stack-4">
+          <textarea id="opml-xml-input" rows="6" class="textarea" placeholder="粘贴 OPML 内容"></textarea>
+          <div class="hb-row hb-row-end">
+            <button id="btn-import-opml-text" type="button" class="btn">导入</button>
+          </div>
+        </div>
+      </div>
+    </section>
+    <button type="button" aria-label="关闭" data-close-dialog="hb-opml-dialog">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+</dialog>
+{% endblock %}

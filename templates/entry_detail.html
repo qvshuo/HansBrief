@@ -1,0 +1,197 @@
+{% extends "base.html" %}
+{% from "_macros.html" import feed_source_links %}
+{% block content %}
+{% set is_multi_source = source_entries | length > 1 %}
+{% set show_view_tabs = story or has_translatable %}
+{% set default_tab = 'summary' if story else ('translation' if has_translatable else 'original') %}
+<article class="hb-stack-6">
+  <header class="hb-stack-4">
+    <a href="{{ '/editions/' ~ edition_meta.id if edition_meta else '/entries' }}" class="hb-back-link" data-action="nav-back">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+      <span>返回</span>
+    </a>
+
+    <div class="hb-stack-2">
+      <h1 class="hb-h1" id="entry-page-title">{{ (story.title if story else None) or entry.zh_title or entry.raw_title }}</h1>
+      {% if not is_multi_source %}
+      {% set show_sub = ((story.title if story else None) or entry.zh_title) and ((story.title if story else None) or entry.zh_title) != entry.raw_title %}
+      <p class="hb-subtitle" id="entry-page-subtitle"{% if not show_sub %} hidden{% endif %}>{{ entry.raw_title }}</p>
+      {% endif %}
+      <div class="hb-meta">
+        {% if is_multi_source %}
+          {{ feed_source_links(story.sources, story.feed_titles) }}
+          <span class="hb-dot">{{ source_entries | length }} 篇报道</span>
+        {% else %}
+          <span>{% if entry.feed_id %}<a href="/entries?feed_id={{ entry.feed_id }}" class="hb-source-link">{{ entry.feed_title or "RSS" }}</a>{% else %}{{ entry.feed_title or "RSS" }}{% endif %}</span>
+          <span class="hb-dot">{{ entry.published_at | local_dt }}</span>
+          {% set ft_label = entry.fulltext_status | zh_fulltext_status %}
+          <span class="hb-dot" id="entry-fulltext-status"{% if not ft_label %} hidden{% endif %}>{{ ft_label }}</span>
+        {% endif %}
+        {% if edition_meta %}
+        <span class="hb-dot"><a href="/editions/{{ edition_meta.id }}" class="hb-source-link">第 {{ edition_meta.edition_no }} 期日报</a></span>
+        {% endif %}
+      </div>
+    </div>
+
+    <div class="hb-entry-toolbar">
+      {% if show_view_tabs %}
+      <div class="tabs" id="entry-view-tabs">
+        <nav role="tablist" aria-orientation="horizontal">
+          {% if story %}
+          <button type="button" role="tab" id="entry-tab-summary" aria-controls="entry-panel-summary" aria-selected="{{ 'true' if default_tab == 'summary' else 'false' }}" tabindex="{{ '0' if default_tab == 'summary' else '-1' }}">摘要</button>
+          {% endif %}
+          {% if has_translatable %}
+          <button type="button" role="tab" id="entry-tab-translation" aria-controls="entry-panel-translation" aria-selected="{{ 'true' if default_tab == 'translation' else 'false' }}" tabindex="{{ '0' if default_tab == 'translation' else '-1' }}">译文</button>
+          {% endif %}
+          <button type="button" role="tab" id="entry-tab-original" aria-controls="entry-panel-original" aria-selected="{{ 'true' if default_tab == 'original' else 'false' }}" tabindex="{{ '0' if default_tab == 'original' else '-1' }}">{% if is_multi_source %}原文 ({{ source_entries | length }}){% else %}原文{% endif %}</button>
+        </nav>
+      </div>
+      <span class="hb-toolbar-sep" aria-hidden="true"></span>
+      {% endif %}
+      <div class="hb-row">
+        {% if not is_multi_source and entry.url %}
+          <a href="{{ entry.url }}" target="_blank" rel="noopener noreferrer" class="btn" data-variant="outline">原网页 ↗</a>
+          <button type="button" class="btn" data-variant="outline" data-action="fetch-fulltext" data-entry-id="{{ entry.id }}">获取全文</button>
+        {% endif %}
+        <button type="button" class="btn" data-variant="ghost" data-action="exclude-entry" data-entry-id="{{ entry.id }}">不感兴趣</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="hb-entry-body">
+    {% if story %}
+    <div role="tabpanel" id="entry-panel-summary" aria-labelledby="entry-tab-summary" {% if default_tab != 'summary' %}hidden{% endif %} class="hb-stack-6">
+      {% if story.delta_note %}
+      <p class="hb-delta">
+        <strong>{% if story.prior_edition_id %}<a href="/editions/{{ story.prior_edition_id }}">延续第 {{ story.prior_edition_no }} 期</a>{% else %}进展{% endif %}：</strong>{{ story.delta_note }}
+      </p>
+      {% endif %}
+      {% if story.summary %}
+      <div class="hb-summary">
+        {% for para in story.summary | paragraphs %}
+        <p class="hb-prose">{{ para }}</p>
+        {% endfor %}
+      </div>
+      {% endif %}
+      {% if story.facts %}
+      <section class="hb-stack-2">
+        <h2 class="hb-section-title">要点</h2>
+        <ul class="hb-facts-compact">
+          {% for f in story.facts %}
+          <li>
+            <span>{{ f.claim }}</span>
+            {% if f.source %}<span class="hb-muted hb-caption">{{ f.source }}</span>{% endif %}
+          </li>
+          {% endfor %}
+        </ul>
+      </section>
+      {% endif %}
+      {% if story.divergence %}
+      <p class="hb-divergence"><strong>报道分歧：</strong>{{ story.divergence }}</p>
+      {% endif %}
+      {% if story.sources and story.sources | length > 1 %}
+      {% set is_multi_feed = story.distinct_feed_count > 1 %}
+      <section class="hb-stack-2">
+        <h2 class="hb-section-title">相关来源</h2>
+        <div class="hb-mini-timeline">
+          {% for src in story.sources %}
+          <div class="hb-mini-timeline-node {% if loop.first %}is-latest{% endif %}">
+            <span class="hb-tabular">{{ src.published_at | local_dt }}</span>
+            {% if is_multi_feed %}<span>{% if src.feed_id %}<a href="/entries?feed_id={{ src.feed_id }}" class="hb-source-link">{{ src.feed_title }}</a>{% else %}{{ src.feed_title }}{% endif %}</span>{% endif %}
+            {% if src.entry_id %}
+            <a href="/entries/{{ src.entry_id }}">{{ src.title }}</a>
+            {% elif src.url %}
+            <a href="{{ src.url }}" target="_blank" rel="noopener noreferrer">{{ src.title }} ↗</a>
+            {% else %}
+            <span>{{ src.title }}</span>
+            {% endif %}
+          </div>
+          {% endfor %}
+        </div>
+      </section>
+      {% endif %}
+    </div>
+    {% endif %}
+
+    <div role="tabpanel" id="entry-panel-original" aria-labelledby="entry-tab-original" {% if default_tab != 'original' %}hidden{% endif %}>
+      {% if is_multi_source %}
+      <div class="hb-source-list">
+        {% for se in source_entries %}
+        <section id="source-entry-{{ se.id }}" class="hb-stack-4">
+          <header class="hb-stack-2">
+            <div class="hb-source-head">
+              <div class="hb-meta">
+                <span>{% if se.feed_id %}<a href="/entries?feed_id={{ se.feed_id }}" class="hb-source-link">{{ se.feed_title or "RSS" }}</a>{% else %}{{ se.feed_title or "RSS" }}{% endif %}</span>
+                <span class="hb-dot">{{ se.published_at | local_dt }}</span>
+                {% set se_ft_label = se.fulltext_status | zh_fulltext_status %}
+                <span class="hb-dot" id="entry-fulltext-status-{{ se.id }}"{% if not se_ft_label %} hidden{% endif %}>{{ se_ft_label }}</span>
+              </div>
+              <div class="hb-row hb-row-tight">
+                {% if se.url %}
+                <a href="{{ se.url }}" target="_blank" rel="noopener noreferrer" class="btn" data-variant="ghost" data-size="sm">原网页 ↗</a>
+                <button type="button" class="btn" data-variant="ghost" data-size="sm" data-action="fetch-fulltext" data-entry-id="{{ se.id }}">获取全文</button>
+                {% endif %}
+              </div>
+            </div>
+            <h3 class="hb-source-title">
+              {% if se.url %}
+              <a href="{{ se.url }}" target="_blank" rel="noopener noreferrer">{{ se.zh_title or se.raw_title }}</a>
+              {% else %}
+              {{ se.zh_title or se.raw_title }}
+              {% endif %}
+            </h3>
+          </header>
+          <div id="original-content-box-{{ se.id }}" class="typeset">
+            {% if se.safe_content_html %}
+            {{ se.safe_content_html | safe }}
+            {% else %}
+            <p class="hb-pre-line">{{ se.plain_text }}</p>
+            {% endif %}
+          </div>
+        </section>
+        {% endfor %}
+      </div>
+      {% else %}
+      <div id="original-content-box" class="typeset">
+        {% if entry.safe_content_html %}
+        {{ entry.safe_content_html | safe }}
+        {% else %}
+        <p class="hb-pre-line">{{ entry.plain_text }}</p>
+        {% endif %}
+      </div>
+      {% endif %}
+    </div>
+
+    {% if has_translatable %}
+    <div role="tabpanel" id="entry-panel-translation" aria-labelledby="entry-tab-translation" {% if default_tab != 'translation' %}hidden{% endif %}>
+      {% if is_multi_source %}
+      <div class="hb-source-list">
+        {% for se in source_entries if se.language != 'zh' %}
+        <section class="hb-stack-3">
+          <div class="hb-source-head">
+            <div class="hb-meta">
+              <span>{% if se.feed_id %}<a href="/entries?feed_id={{ se.feed_id }}" class="hb-source-link">{{ se.feed_title or "RSS" }}</a>{% else %}{{ se.feed_title or "RSS" }}{% endif %}</span>
+              <span class="hb-dot">{{ se.published_at | local_dt }}</span>
+            </div>
+          </div>
+          <h3 class="hb-source-title">{{ se.zh_title or se.raw_title }}</h3>
+          <div id="full-translation-box-{{ se.id }}" class="typeset" {% if not se.safe_translation_html %}hidden{% endif %}>{{ se.safe_translation_html | safe }}</div>
+          <div id="translation-empty-hint-{{ se.id }}" {% if se.safe_translation_html %}hidden{% endif %}>
+            {% set is_tr = se.id in translating_ids %}
+            <button type="button" class="btn" data-variant="outline" data-size="sm" data-action="translate-full" data-entry-id="{{ se.id }}" {% if is_tr %}data-translating="true" disabled{% endif %}>{{ '翻译中…' if is_tr else '生成译文' }}</button>
+          </div>
+        </section>
+        {% endfor %}
+      </div>
+      {% else %}
+      <div id="full-translation-box" class="typeset" {% if not entry.safe_translation_html %}hidden{% endif %}>{{ entry.safe_translation_html | safe }}</div>
+      <div id="translation-empty-hint" {% if entry.safe_translation_html %}hidden{% endif %}>
+        {% set is_tr = entry.id in translating_ids %}
+        <button type="button" class="btn" data-variant="outline" data-action="translate-full" data-entry-id="{{ entry.id }}" {% if is_tr %}data-translating="true" disabled{% endif %}>{{ '翻译中…' if is_tr else '生成译文' }}</button>
+      </div>
+      {% endif %}
+    </div>
+    {% endif %}
+  </div>
+</article>
+{% endblock %}

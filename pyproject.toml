@@ -1,0 +1,36 @@
+[project]
+name = "hansbrief"
+version = "2.0.0"
+description = "Personal AI information hub that fetches RSS/Atom/JSON feeds, scrapes full text, and synthesizes a daily Chinese digest."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115.0,<1.0.0",
+  "feedparser>=6.0.11,<7.0.0",
+  "httpx>=0.27.0,<1.0.0",
+  "jinja2>=3.1.4,<4.0.0",
+  "lxml-html-clean>=0.4.8",
+  "opencc-pyo3>=0.1.0",
+  "pydantic>=2.9.0,<3.0.0",
+  "readability-lxml>=0.9",
+  "uvicorn[standard]>=0.58.0,<1.0.0",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=9.0.0,<10.0.0",
+]
+
+[project.scripts]
+hansbrief = "hansbrief.__main__:main"
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["hansbrief"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

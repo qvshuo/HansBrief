@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="hb-stack-6">
+  <header class="hb-page-header">
+    <div class="hb-page-header-main">
+      <h1 class="hb-h1">设置</h1>
+    </div>
+  </header>
+
+  <form id="settings-form" class="hb-settings-form hb-stack-8" novalidate>
+    <section class="hb-settings-section">
+      <div class="hb-settings-head">
+        <h2>通用模型</h2>
+        <button type="button" class="btn" data-variant="outline" data-size="sm" data-test-profile="general">测试连接</button>
+      </div>
+      <div class="hb-stack-4">
+        <label class="hb-field">
+          <span class="label">接口地址</span>
+          <input id="llm-general-base-url" type="url" class="input" value="{{ general_profile.base_url }}" placeholder="https://api.openai.com/v1" required />
+        </label>
+        <label class="hb-field">
+          <span class="label">模型名称</span>
+          <input id="llm-general-model" type="text" class="input" value="{{ general_profile.model }}" placeholder="gpt-6-luna" required />
+        </label>
+        <label class="hb-field">
+          <span class="label">API 密钥</span>
+          <input
+            id="llm-general-api-key"
+            type="password"
+            autocomplete="new-password"
+            class="input"
+            value="{% if secret_status.general %}••••••••••••{% endif %}"
+            placeholder="sk-..."
+            data-configured="{{ 'true' if secret_status.general else 'false' }}"
+            data-masked="{{ 'true' if secret_status.general else 'false' }}"
+          />
+        </label>
+      </div>
+    </section>
+
+    <section class="hb-settings-section">
+      <div class="hb-settings-head">
+        <h2>翻译模型<span class="hb-title-sub">可选</span></h2>
+        <button type="button" class="btn" data-variant="outline" data-size="sm" data-test-profile="translate">测试连接</button>
+      </div>
+      <div class="hb-stack-4">
+        <label class="hb-field">
+          <span class="label">接口地址</span>
+          <input id="llm-translate-base-url" type="url" class="input" value="{{ translate_profile.base_url }}" placeholder="https://api.openai.com/v1" />
+        </label>
+        <label class="hb-field">
+          <span class="label">模型名称</span>
+          <input id="llm-translate-model" type="text" class="input" value="{{ translate_profile.model }}" placeholder="gpt-6-luna" />
+        </label>
+        <label class="hb-field">
+          <span class="label">API 密钥</span>
+          <input
+            id="llm-translate-api-key"
+            type="password"
+            autocomplete="new-password"
+            class="input"
+            value="{% if secret_status.translate %}••••••••••••{% endif %}"
+            placeholder="sk-..."
+            data-configured="{{ 'true' if secret_status.translate else 'false' }}"
+            data-masked="{{ 'true' if secret_status.translate else 'false' }}"
+          />
+        </label>
+      </div>
+    </section>
+
+    <section class="hb-settings-section">
+      <div class="hb-settings-head">
+        <h2 id="heading-editorial-excludes">过滤规则</h2>
+        <span id="hb-excludes-count" class="hb-caption hb-muted"{% if not config.editorial.excludes %} hidden{% endif %}>{{ config.editorial.excludes | length }} 条</span>
+      </div>
+      <div class="hb-stack-4">
+        <textarea id="editorial-excludes" rows="4" class="textarea" aria-labelledby="heading-editorial-excludes" placeholder="每行一条过滤规则">{{ config.editorial.excludes | join('\n') }}</textarea>
+      </div>
+    </section>
+
+    <section class="hb-settings-section">
+      <div class="hb-settings-head">
+        <h2 id="heading-edition-schedule">日报更新时间</h2>
+      </div>
+      <div class="hb-stack-4">
+        <input id="edition-schedule" type="text" inputmode="numeric" maxlength="5" class="input" aria-labelledby="heading-edition-schedule" value="{{ config.edition.schedule_time }}" placeholder="08:00" />
+      </div>
+    </section>
+
+    <section class="hb-settings-section">
+      <div class="hb-settings-head">
+        <h2 id="heading-edition-timezone">时区设置</h2>
+      </div>
+      <div class="hb-stack-4">
+        <input id="edition-timezone" type="text" list="hb-timezone-list" class="input" aria-labelledby="heading-edition-timezone" value="{{ config.edition.timezone }}" placeholder="Asia/Shanghai" />
+        <datalist id="hb-timezone-list">
+          <option value="Asia/Shanghai"></option>
+          <option value="Asia/Hong_Kong"></option>
+          <option value="Asia/Taipei"></option>
+          <option value="Asia/Tokyo"></option>
+          <option value="Asia/Singapore"></option>
+          <option value="UTC"></option>
+          <option value="Europe/London"></option>
+          <option value="Europe/Berlin"></option>
+          <option value="America/New_York"></option>
+          <option value="America/Los_Angeles"></option>
+        </datalist>
+      </div>
+    </section>
+
+    <div class="hb-sticky-actions">
+      <div class="hb-container hb-sticky-actions-inner">
+        <span id="hb-unsaved-hint" class="hb-caption hb-muted" hidden>有未保存的更改</span>
+        <button type="submit" id="hb-save-btn" class="btn" disabled>保存</button>
+      </div>
+    </div>
+  </form>
+</div>
+{% endblock %}

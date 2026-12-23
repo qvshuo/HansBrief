@@ -1,0 +1,25 @@
+{
+  "llm": {
+    "general": {
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "",
+      "model": "gpt-6-luna",
+      "temperature": 0.2,
+      "extra_params": {}
+    },
+    "translate": {
+      "base_url": "",
+      "api_key": "",
+      "model": "",
+      "temperature": 0.1,
+      "extra_params": {}
+    }
+  },
+  "editorial": {
+    "excludes": []
+  },
+  "edition": {
+    "timezone": "Asia/Shanghai",
+    "schedule_time": "08:00"
+  }
+}

@@ -1,0 +1,764 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+import httpx
+import pytest
+from pydantic import BaseModel, ValidationError
+
+from hansbrief.actions import summarize_exclude_rule, translate_entry_full
+from hansbrief.config import AppConfig, load_config
+from hansbrief.db import Database, utc_now_iso
+from hansbrief.edition import count_unbriefed_entries, generate_edition
+from hansbrief.llm import LLMClient, LLMContextLengthError
+from hansbrief.prompts import PromptLoader
+from hansbrief.text_utils import sanitize_html
+
+
+def _seed_entry(
+    db: Database,
+    *,
+    feed_id: int = 1,
+    uid: str,
+    title: str,
+    body: str,
+    url: str,
+    published_at: str = "2026-12-22T01:00:00+00:00",
+    feed_title: str = "Sys Feed",
+) -> int:
+    now_iso = utc_now_iso()
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO feeds (feed_id, feed_url, title, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+            (feed_id, f"https://f{feed_id}.test/rss", feed_title, now_iso, now_iso),
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO entries (
+                feed_id, entry_uid, feed_title, url, canonical_url,
+                raw_title, raw_content_html, plain_text, content_hash,
+                language, fulltext_status, published_at, fetched_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'other', 'none', ?, ?)
+            """,
+            (
+                feed_id,
+                uid,
+                feed_title,
+                url,
+                url,
+                title,
+                f"<p>{body}</p>",
+                body,
+                f"hash-{uid}",
+                published_at,
+                now_iso,
+            ),
+        )
+        eid = int(cur.lastrowid)
+        db.upsert_search_doc(conn, "entry", eid, title, body, feed_title)
+        return eid
+
+
+def test_two_pass_edition_lazy_fulltext_and_reader_memory(
+    tmp_db: Database, app_config: AppConfig
+) -> None:
+    eid_pg = _seed_entry(
+        tmp_db,
+        uid="pg-1",
+        title="PostgreSQL 18.2 Released",
+        body="Teaser only...",
+        url="https://pg.test/18-2",
+    )
+    with tmp_db.transaction() as conn:
+        conn.execute("UPDATE feeds SET fetch_fulltext = 1 WHERE feed_id = 1")
+    eid_ad = _seed_entry(
+        tmp_db,
+        uid="ad-1",
+        title="Black Friday Cloud Sale",
+        body="Buy hosting 50% off now!",
+        url="https://ad.test/sale",
+    )
+
+    scraped_urls: list[str] = []
+
+    def ft_handler(req: httpx.Request) -> httpx.Response:
+        scraped_urls.append(str(req.url))
+        html = (
+            "<html><body><article><h1>PostgreSQL 18.2</h1>"
+            + "".join(
+                f"<p>Section {i}: Fixes CVE-2026-1142 logical replication memory leak and speeds parallel index builds by 14%.</p>"
+                for i in range(10)
+            )
+            + "</article></body></html>"
+        )
+        return httpx.Response(200, text=html, headers={"content-type": "text/html"})
+
+    def llm_ed1(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        assert "max_tokens" not in body
+        sys_p = body["messages"][0]["content"]
+        if "第一阶段" in sys_p:
+            out = {
+                "stories": [
+                    {
+                        "theme": "数据库",
+                        "depth": "deep",
+                        "entry_ids": [eid_pg, 999999],
+                        "prior_edition_id": 8888,
+                        "working_angle": "核实 CVE 与性能数据",
+                    }
+                ]
+            }
+        else:
+            out = {
+                "title": "PostgreSQL 修复复制泄漏",
+                "lead": "PostgreSQL 18.2 正式修复关键内存泄漏。",
+                "groups": [
+                    {
+                        "theme": "数据库",
+                        "items": [
+                            {
+                                "depth": "deep",
+                                "title": "PostgreSQL 18.2 修复 CVE-2026-1142",
+                                "summary": "修复逻辑复制内存泄漏 CVE-2026-1142，并行索引构建提速 14%。",
+                                "delta_note": "",
+                                "prior_edition_id": None,
+                                "signal_score": 88,
+                                "confidence_score": 92,
+                                "facts": [
+                                    {
+                                        "claim": "修复 CVE-2026-1142",
+                                        "source": "官方公告",
+                                    }
+                                ],
+                                "divergence": "单一来源不应标为分歧",
+                                "entry_ids": [eid_pg],
+                            }
+                        ],
+                    }
+                ],
+            }
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(out, ensure_ascii=False)}}]})
+
+    prompts = PromptLoader()
+    res1 = generate_edition(
+        tmp_db,
+        app_config,
+        LLMClient(tmp_db, app_config, transport=httpx.MockTransport(llm_ed1)),
+        prompts,
+        fulltext_transport=httpx.MockTransport(ft_handler),
+        now=datetime(2026, 12, 22, 1, 0, tzinfo=timezone.utc),
+    )
+    assert res1["status"] == "ready"
+    ed1_id = res1["edition"]["id"]
+    assert res1["edition"]["edition_no"] == 1
+    assert res1["edition"]["groups"][0]["items"][0]["divergence"] == ""
+    assert scraped_urls == ["https://pg.test/18-2"]
+    assert count_unbriefed_entries(tmp_db) == 0
+
+    with tmp_db.read() as conn:
+        ad_row = conn.execute("SELECT status, briefed_edition_id FROM entries WHERE id = ?", (eid_ad,)).fetchone()
+        pg_row = conn.execute("SELECT status, briefed_edition_id, fulltext_status FROM entries WHERE id = ?", (eid_pg,)).fetchone()
+    assert ad_row["status"] == "archived" and ad_row["briefed_edition_id"] is None
+    assert pg_row["status"] == "briefed" and pg_row["briefed_edition_id"] == ed1_id and pg_row["fulltext_status"] == "fetched"
+    assert any(h["doc_type"] == "entry" and int(h["doc_id"]) == eid_pg for h in tmp_db.search("修复"))
+
+    # Empty pool produces no empty edition
+    res_empty = generate_edition(
+        tmp_db,
+        app_config,
+        LLMClient(tmp_db, app_config, transport=httpx.MockTransport(llm_ed1)),
+        prompts,
+    )
+    assert res_empty["status"] == "empty" and res_empty["edition"] is None
+
+    # Edition 2 sees Reader Memory from Edition 1 and records delta_note
+    eid_follow = _seed_entry(
+        tmp_db,
+        uid="pg-follow",
+        title="PG 18.2 ARM64 OOM Report",
+        body="On ARM64 16-core with 500GB WAL backlog, OOM still occurs unless capped at 8GB.",
+        url="https://ops.test/pg-oom",
+    )
+
+    def llm_ed2(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        sys_p = body["messages"][0]["content"]
+        usr_p = body["messages"][1]["content"]
+        if "第一阶段" in sys_p:
+            assert f"[edition_id={ed1_id}]" in usr_p
+            out = {
+                "stories": [
+                    {
+                        "theme": "数据库",
+                        "depth": "standard",
+                        "entry_ids": [eid_follow],
+                        "prior_edition_id": ed1_id,
+                        "working_angle": "反例复现",
+                        "need_fulltext_entry_ids": [],
+                    }
+                ]
+            }
+        else:
+            out = {
+                "title": "PG 18.2 出现高 WAL 边界反例",
+                "lead": "运维实测显示高 WAL 场景下仍需限流。",
+                "groups": [
+                    {
+                        "theme": "数据库",
+                        "items": [
+                            {
+                                "depth": "standard",
+                                "title": "ARM64 高 WAL 场景仍触发 OOM",
+                                "summary": "开发者实测限制 max_slot_wal_keep_size=8GB 后缓解。",
+                                "delta_note": "相对上期官方修复，出现高 WAL 边界反例。",
+                                "prior_edition_id": ed1_id,
+                                "signal_score": 76,
+                                "confidence_score": 85,
+                                "facts": [],
+                                "divergence": "与官方修复声明存在边界分歧",
+                                "entry_ids": [eid_follow],
+                            }
+                        ],
+                    }
+                ],
+            }
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(out, ensure_ascii=False)}}]})
+
+    res2 = generate_edition(
+        tmp_db,
+        app_config,
+        LLMClient(tmp_db, app_config, transport=httpx.MockTransport(llm_ed2)),
+        prompts,
+    )
+    assert res2["status"] == "ready"
+    item2 = res2["edition"]["groups"][0]["items"][0]
+    assert item2["prior_edition_id"] == ed1_id
+    assert item2["prior_edition_no"] == 1
+    assert "高 WAL" in item2["delta_note"]
+    assert item2["divergence"] == "与官方修复声明存在边界分歧"
+
+
+def test_exclude_rule_translate_adaptive_and_config(
+    tmp_db: Database, tmp_config_path: Path, app_config: AppConfig
+) -> None:
+    assert AppConfig().editorial.excludes == []
+    bad = app_config.storage_dict()
+    bad["llm"]["general"]["model"] = "  "
+    with pytest.raises(ValidationError):
+        AppConfig.model_validate(bad)
+
+    assert "javascript:" not in sanitize_html('<a href="javascript:alert(1)">x</a>')
+
+    hero_img = '<figure><a href="https://img.test/hero-full.jpg"><img src="https://img.test/hero.jpg" alt="Hero" /></a><figcaption>Caption one.</figcaption></figure>'
+    code_block = '<pre><code>SELECT 1;\n-- unchanged</code></pre>'
+    long_html = (
+        hero_img
+        + "\n"
+        + "\n".join(f"<p>Paragraph {i}: Measured 42.{i}% latency improvement.</p>" for i in range(120))
+        + "\n"
+        + code_block
+    )
+    eid = _seed_entry(
+        tmp_db,
+        uid="tr-1",
+        title="Long Engineering Post",
+        body="Long body placeholder",
+        url="https://eng.test/long",
+    )
+    with tmp_db.transaction() as conn:
+        conn.execute(
+            "UPDATE entries SET raw_content_html = ?, plain_text = ? WHERE id = ?",
+            (long_html, "Paragraph latency improvement " * 50, eid),
+        )
+
+    overflows = 0
+    chunks = 0
+    title_calls = 0
+
+    def tr_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal overflows, chunks, title_calls
+        body = json.loads(req.content.decode("utf-8"))
+        sys_p = body["messages"][0]["content"]
+        usr_p = body["messages"][1]["content"]
+        if "specialized in HTML" not in sys_p:
+            title_calls += 1
+            return httpx.Response(200, json={"choices": [{"message": {"content": "长篇工程文章"}}]})
+        if len(usr_p) > 2200 and usr_p.count("<p>") > 1:
+            overflows += 1
+            return httpx.Response(400, json={"error": {"message": "maximum context length exceeded"}})
+        chunks += 1
+        assert "hb-img.local" in usr_p or "<p>" in usr_p
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": usr_p.replace("Caption one.", "图注一。").replace("Paragraph ", "段落 ")}}]},
+        )
+
+    app_config.llm.translate.base_url = "https://tr.test/v1"
+    app_config.llm.translate.model = "trans-v1"
+    app_config.llm.translate.api_key = "tr-key"
+    llm_tr = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(tr_handler))
+    tr_res = translate_entry_full(tmp_db, app_config, llm_tr, PromptLoader(), eid)
+    assert title_calls == 1 and tr_res["zh_title"] == "长篇工程文章"
+    assert overflows >= 1 and chunks >= 3
+    assert "https://img.test/hero.jpg" in tr_res["safe_translation_html"]
+    assert "hb-img.local" not in tr_res["safe_translation_html"]
+    assert "图注一。" in tr_res["safe_translation_html"]
+    assert "<pre><code>SELECT 1;\n-- unchanged</code></pre>" in tr_res["safe_translation_html"]
+
+    prev_chunks = chunks
+    tr_cached = translate_entry_full(tmp_db, app_config, llm_tr, PromptLoader(), eid)
+    assert tr_cached["cached"] is True and chunks == prev_chunks
+
+    with tmp_db.transaction() as conn:
+        conn.execute(
+            "UPDATE entries SET raw_meta_json = ? WHERE id = ?",
+            (json.dumps({"tags": ["Deals", "Cloud"]}, ensure_ascii=False), eid),
+        )
+    seen_exclude_prompt = ""
+
+    def ex_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal seen_exclude_prompt
+        seen_exclude_prompt = json.loads(req.content.decode("utf-8"))["messages"][1]["content"]
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps({"rule": "屏蔽：「主机促销广告」。"}, ensure_ascii=False)}}]},
+        )
+
+    llm_ex = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(ex_handler))
+    ex_res = summarize_exclude_rule(tmp_db, app_config, llm_ex, PromptLoader(), eid)
+    assert ex_res["rule"] == "主机促销广告"
+    assert "标签：Deals、Cloud" in seen_exclude_prompt
+
+    class Out(BaseModel):
+        ok: bool
+
+    llm_ctx = LLMClient(
+        tmp_db,
+        app_config,
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(400, json={"error": {"message": "maximum context length exceeded"}})
+        ),
+    )
+    with pytest.raises(LLMContextLengthError):
+        llm_ctx.complete_json(
+            task_name="editorial_select",
+            system_prompt="s",
+            user_prompt="u",
+            prompt_version="v1",
+            schema_cls=Out,
+        )
+
+    assert load_config(tmp_config_path).llm.general.resolve_api_key() == "test-llm-secret-key"
+    dest = tmp_db.backup_to(tmp_config_path.parent / "bak.db")
+    conn = sqlite3.connect(str(dest))
+    try:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        conn.close()
+    assert tmp_db.maintenance(cache_ttl_days=60)["pruned_cache"] == 0
+
+
+def test_scoring_guardrail_ordering_and_multisource_counts(
+    tmp_db: Database, app_config: AppConfig
+) -> None:
+    # Same-feed multi-article merge
+    s1 = _seed_entry(
+        tmp_db,
+        feed_id=1,
+        uid="sf-1",
+        title="Kernel 7.5 Part 1",
+        body="Subsystem A updates.",
+        url="https://f1.test/k1",
+        published_at="2026-12-22T01:00:00+00:00",
+        feed_title="Sys Feed",
+    )
+    s2 = _seed_entry(
+        tmp_db,
+        feed_id=1,
+        uid="sf-2",
+        title="Kernel 7.5 Part 2",
+        body="Subsystem B updates.",
+        url="https://f1.test/k2",
+        published_at="2026-12-22T02:00:00+00:00",
+        feed_title="Sys Feed",
+    )
+    # Cross-feed multi-article merge
+    c1 = _seed_entry(
+        tmp_db,
+        feed_id=2,
+        uid="cf-1",
+        title="Release Note A",
+        body="Feed A reports release.",
+        url="https://f2.test/r1",
+        published_at="2026-12-22T01:30:00+00:00",
+        feed_title="Feed A",
+    )
+    c2 = _seed_entry(
+        tmp_db,
+        feed_id=3,
+        uid="cf-2",
+        title="Release Note B",
+        body="Feed B reports release.",
+        url="https://f3.test/r2",
+        published_at="2026-12-22T03:00:00+00:00",
+        feed_title="Feed B",
+    )
+    # Low-confidence item attempting deep depth
+    r1 = _seed_entry(
+        tmp_db,
+        feed_id=4,
+        uid="rumor-1",
+        title="Unverified Rumor",
+        body="Anonymous leak claims launch tomorrow.",
+        url="https://f4.test/rumor",
+        published_at="2026-12-22T04:00:00+00:00",
+        feed_title="Rumor Feed",
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sys_p = json.loads(req.content.decode("utf-8"))["messages"][0]["content"]
+        if "第一阶段" in sys_p:
+            out = {
+                "stories": [
+                    {"theme": "综合", "depth": "standard", "entry_ids": [s1, s2], "working_angle": "same feed"},
+                    {"theme": "综合", "depth": "standard", "entry_ids": [c1, c2], "working_angle": "cross feed"},
+                    {"theme": "综合", "depth": "deep", "entry_ids": [r1], "working_angle": "rumor"},
+                ]
+            }
+        else:
+            out = {
+                "title": "量化评分测试",
+                "lead": "测试多源去重、排序与低置信降级。",
+                "groups": [
+                    {
+                        "theme": "综合",
+                        "items": [
+                            {
+                                "depth": "deep",
+                                "title": "未证实爆料",
+                                "summary": "据传明日发布，尚未获官方证实。",
+                                "signal_score": 80,
+                                "confidence_score": 35,
+                                "facts": [],
+                                "divergence": "",
+                                "entry_ids": [r1],
+                            },
+                            {
+                                "depth": "standard",
+                                "title": "同源两篇汇总",
+                                "summary": "同源两篇子系统动态合并。",
+                                "signal_score": 60,
+                                "confidence_score": 85,
+                                "facts": [],
+                                "divergence": "",
+                                "entry_ids": [s1, s2],
+                            },
+                            {
+                                "depth": "standard",
+                                "title": "跨源两篇汇总",
+                                "summary": "两个独立来源共同印证。",
+                                "signal_score": 78,
+                                "confidence_score": 90,
+                                "facts": [],
+                                "divergence": "",
+                                "entry_ids": [c1, c2],
+                            },
+                        ],
+                    }
+                ],
+            }
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(out, ensure_ascii=False)}}]})
+
+    res = generate_edition(
+        tmp_db,
+        app_config,
+        LLMClient(tmp_db, app_config, transport=httpx.MockTransport(handler)),
+        PromptLoader(),
+        now=datetime(2026, 12, 22, 5, 0, tzinfo=timezone.utc),
+    )
+    assert res["status"] == "ready"
+    items = res["edition"]["groups"][0]["items"]
+    assert len(items) == 3
+
+    # Low-confidence deep item downgraded to standard; sorted by signal_score descending: 80, 78, 60
+    assert [it["title"] for it in items] == ["未证实爆料", "跨源两篇汇总", "同源两篇汇总"]
+    assert all(it["depth"] == "standard" for it in items)
+
+    cross_item = items[1]
+    assert cross_item["feed_titles"] == ["Feed B", "Feed A"]
+    assert cross_item["distinct_feed_count"] == 2
+    assert cross_item["article_count"] == 2
+
+    same_item = items[2]
+    assert same_item["feed_titles"] == ["Sys Feed"]
+    assert same_item["distinct_feed_count"] == 1
+    assert same_item["article_count"] == 2
+
+
+def test_stratified_pool_fairness_and_char_count(
+    tmp_db: Database, app_config: AppConfig
+) -> None:
+    # Seed 12 newer distinct entries in high-volume feed 1
+    topics = [
+        ("Kernel Scheduler", "CFS tuning patch adjusts latency slices across NUMA nodes."),
+        ("Wayland Compositor", "New protocol adds HDR metadata passthrough for external displays."),
+        ("SQLite Storage", "WAL checkpoint batching cuts fsync stalls under burst writes."),
+        ("OpenSSL TLS", "Handshake caching lowers cold latency for mobile clients."),
+        ("Rust Compiler", "Borrow checker diagnostics highlight async lifetime spans."),
+        ("Docker Runtime", "OverlayFS layer pruning reclaims stale buildkit caches."),
+        ("Nginx Proxy", "HTTP/3 congestion control improves packet loss recovery."),
+        ("Redis Streams", "Consumer group claiming avoids stuck pending entries."),
+        ("Git Plumbing", "MidX bitmap generation speeds monorepo fetch operations."),
+        ("Systemd Journal", "Zstd frame indexing reduces cold log query memory."),
+        ("Clang Optimizer", "Loop vectorization gains throughput on ARM SVE targets."),
+        ("Btrfs Scrub", "RAID metadata verification handles power-loss recovery."),
+    ]
+    for i, (t_title, t_body) in enumerate(topics):
+        _seed_entry(
+            tmp_db,
+            feed_id=1,
+            uid=f"hv-{i}",
+            title=t_title,
+            body=t_body,
+            url=f"https://hv.test/{i}",
+            published_at=f"2026-12-22T{10 + i:02d}:00:00+00:00",
+            feed_title="High Volume Feed",
+        )
+    # Seed 2 slightly older entries in low-frequency blog feed 2
+    low_e1 = _seed_entry(
+        tmp_db,
+        feed_id=2,
+        uid="lf-1",
+        title="Deep Blog Essay 1",
+        body="In-depth analysis " * 40,
+        url="https://lf.test/1",
+        published_at="2026-12-22T02:00:00+00:00",
+        feed_title="Quiet Blog",
+    )
+    low_e2 = _seed_entry(
+        tmp_db,
+        feed_id=2,
+        uid="lf-2",
+        title="Deep Blog Essay 2",
+        body="Engineering retrospective " * 30,
+        url="https://lf.test/2",
+        published_at="2026-12-22T01:00:00+00:00",
+        feed_title="Quiet Blog",
+    )
+
+    seen_candidates: list[dict] = []
+    select_user_prompt = ""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal seen_candidates, select_user_prompt
+        body = json.loads(req.content.decode("utf-8"))
+        sys_p = body["messages"][0]["content"]
+        usr_p = body["messages"][1]["content"]
+        if "第一阶段" in sys_p:
+            select_user_prompt = usr_p
+            pool_block = usr_p.rsplit("）：\n", 1)[1]
+            seen_candidates = [
+                {"entry_id": int(line.split(" | ", 1)[0][2:]), "raw": line}
+                for line in pool_block.splitlines()
+                if line.startswith("[#")
+            ]
+            out = {"stories": []}
+        else:
+            out = {"title": "空", "lead": "", "groups": []}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(out, ensure_ascii=False)}}]})
+
+    res = generate_edition(
+        tmp_db,
+        app_config,
+        LLMClient(tmp_db, app_config, transport=httpx.MockTransport(handler)),
+        PromptLoader(),
+        now=datetime(2026, 12, 22, 23, 0, tzinfo=timezone.utc),
+        max_pool=10,
+    )
+    assert res["status"] == "no_signal"
+    assert len(seen_candidates) == 10
+    cand_ids = {c["entry_id"] for c in seen_candidates}
+    assert low_e1 in cand_ids and low_e2 in cand_ids
+    # Round-robin interleaving places Quiet Blog near the top (anti Lost-in-the-Middle)
+    assert seen_candidates[1]["entry_id"] == low_e1
+    assert all("字" in c["raw"] for c in seen_candidates)
+    assert "编辑手册" not in select_user_prompt
+
+
+def test_llm_streaming_sse_and_fallback(
+    tmp_db: Database, app_config: AppConfig
+) -> None:
+    class PingOut(BaseModel):
+        answer: str
+
+    # 1. True SSE stream with reasoning_content + content chunks + [DONE]
+    sse_bytes = (
+        'data: {"choices":[{"delta":{"reasoning_content":"analyzing..."}}]}\n\n'
+        'data: {"choices":[{"delta":{"content":"{\\"answer\\": "}}]}\n\n'
+        'data: {"choices":[{"delta":{"content":"\\"ok\\"}"}}]}\n\n'
+        'data: [DONE]\n\n'
+    ).encode("utf-8")
+
+    progress_events: list[tuple[int, int]] = []
+
+    def sse_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        assert body["stream"] is True
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+            content=sse_bytes,
+        )
+
+    llm_sse = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(sse_handler))
+    res_sse, cached = llm_sse.complete_json(
+        task_name="editorial_write",
+        system_prompt="s",
+        user_prompt="u1",
+        prompt_version="v1",
+        schema_cls=PingOut,
+        on_progress=lambda c, t: progress_events.append((c, t)),
+    )
+    assert res_sse.answer == "ok" and cached is False
+    assert len(progress_events) >= 1
+
+    # 2. Automatic fallback when server rejects stream=true with 400
+    seen_streams: list[bool] = []
+
+    def fallback_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_streams.append(bool(body.get("stream")))
+        if body.get("stream") is True:
+            return httpx.Response(400, json={"error": {"message": "stream parameter is not supported"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"answer":"fallback"}'}}]})
+
+    llm_fb = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(fallback_handler))
+    res_fb, _ = llm_fb.complete_json(
+        task_name="editorial_write",
+        system_prompt="s",
+        user_prompt="u2",
+        prompt_version="v1",
+        schema_cls=PingOut,
+    )
+    assert res_fb.answer == "fallback"
+    assert seen_streams == [True, False]
+
+
+def test_pipeline_guardrails_neardup_interleave_ids_and_groups(
+    tmp_db: Database, app_config: AppConfig
+) -> None:
+    from hansbrief.edition import _dedup_near_duplicates, _load_stratified_pool, _strip_internal_ids
+
+    assert _strip_internal_ids("修复漏洞 [entry_id=12] (entry 34) [#56]") == "修复漏洞"
+    assert _strip_internal_ids("issue #123 remains open") == "issue #123 remains open"
+
+    reprint_a = _seed_entry(
+        tmp_db,
+        feed_id=1,
+        uid="dup-a",
+        title="Linux 7.5 Release Candidate Published",
+        body="Linus Torvalds published Linux 7.5-rc1 today with major scheduler fixes and DRM updates for AMD and Intel GPUs.",
+        url="https://f1.test/dup-a",
+        published_at="2026-12-22T10:00:00+00:00",
+        feed_title="Feed One",
+    )
+    reprint_b = _seed_entry(
+        tmp_db,
+        feed_id=2,
+        uid="dup-b",
+        title="Linux 7.5 Release Candidate Published",
+        body="Linus Torvalds published Linux 7.5-rc1 today with major scheduler fixes and DRM updates for AMD and Intel GPUs. Extra benchmark details included here.",
+        url="https://f2.test/dup-b",
+        published_at="2026-12-22T09:00:00+00:00",
+        feed_title="Feed Two",
+    )
+    distinct_c = _seed_entry(
+        tmp_db,
+        feed_id=1,
+        uid="dist-c",
+        title="PostgreSQL 19 Preview Notes",
+        body="PgCon keynote outlined parallel vacuum improvements and async IO tuning for NVMe storage arrays.",
+        url="https://f1.test/dist-c",
+        published_at="2026-12-22T11:00:00+00:00",
+        feed_title="Feed One",
+    )
+
+    pool, suppressed = _load_stratified_pool(tmp_db, limit=10)
+    assert suppressed == [reprint_a]
+    assert [int(r["id"]) for r in pool] == [distinct_c, reprint_b]
+
+    # Verify group sorting, Pass 2 depth lock (cannot inflate pulse -> deep), internal ID scrubbing, and dup retirement
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        sys_p = body["messages"][0]["content"]
+        usr_p = body["messages"][1]["content"]
+        if "第一阶段" in sys_p:
+            assert "过滤规则：" in usr_p and "屏蔽规则：" not in usr_p
+            out = {
+                "stories": [
+                    {"theme": "Minor", "depth": "pulse", "entry_ids": [distinct_c], "working_angle": "brief"},
+                    {"theme": "Major", "depth": "deep", "entry_ids": [reprint_b], "working_angle": "core"},
+                ]
+            }
+        else:
+            assert "屏蔽规则" not in usr_p and "过滤规则" not in usr_p
+            out = {
+                "title": "Linux 7.5-rc1 发布 (entry 99)",
+                "lead": "主要更新说明 [entry_id=88]",
+                "groups": [
+                    {
+                        "theme": "Minor",
+                        "items": [
+                            {
+                                "depth": "deep",
+                                "title": "PostgreSQL 19 预览 [#12]",
+                                "summary": "概要（entry 12）",
+                                "signal_score": 55,
+                                "confidence_score": 90,
+                                "facts": [],
+                                "divergence": "",
+                                "entry_ids": [distinct_c],
+                            }
+                        ],
+                    },
+                    {
+                        "theme": "Major",
+                        "items": [
+                            {
+                                "depth": "deep",
+                                "title": "Linux 7.5-rc1 发布",
+                                "summary": "调度器与 DRM 驱动更新。",
+                                "signal_score": 92,
+                                "confidence_score": 95,
+                                "facts": [],
+                                "divergence": "",
+                                "entry_ids": [reprint_b],
+                            }
+                        ],
+                    },
+                ],
+            }
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(out, ensure_ascii=False)}}]})
+
+    res = generate_edition(
+        tmp_db,
+        app_config,
+        LLMClient(tmp_db, app_config, transport=httpx.MockTransport(handler)),
+        PromptLoader(),
+        now=datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc),
+    )
+    assert res["status"] == "ready"
+    ed = res["edition"]
+    assert "entry" not in ed["title"] and "entry_id" not in ed["lead"]
+    assert [g["theme"] for g in ed["groups"]] == ["Major", "Minor"]
+    minor_item = ed["groups"][1]["items"][0]
+    assert minor_item["depth"] == "pulse"
+    assert "[#" not in minor_item["title"] and "entry" not in minor_item["summary"]
+    with tmp_db.read() as conn:
+        sup_row = conn.execute("SELECT status FROM entries WHERE id = ?", (reprint_a,)).fetchone()
+    assert sup_row["status"] == "archived"
+

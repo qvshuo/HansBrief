@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="hb-stack-6">
+  <header class="hb-page-header">
+    <div class="hb-page-header-main">
+      <h1 class="hb-h1">搜索</h1>
+      {% if query.strip() %}
+      <div class="hb-meta"><span>{% if total_results %}找到 {{ total_results }} 条结果{% else %}未找到相关结果{% endif %}</span></div>
+      {% endif %}
+    </div>
+  </header>
+
+  <form action="/search" method="get">
+    <div class="hb-search-bar">
+      <input type="search" name="q" value="{{ query }}" placeholder="搜索日报和文章" class="input" autofocus />
+      <button type="submit" class="btn">搜索</button>
+    </div>
+  </form>
+
+  {% if edition_results %}
+  <section class="hb-stack-3">
+    <h2 class="hb-section-title">日报（{{ edition_results | length }}）</h2>
+    <div class="hb-list">
+      {% for r in edition_results %}
+      <article class="hb-list-row">
+        <div class="hb-meta">
+          {% if r.source %}<span>{{ r.source }}</span>{% endif %}
+          {% if r.date %}<span{% if r.source %} class="hb-dot"{% endif %}>{{ r.date | local_date }}</span>{% endif %}
+        </div>
+        <h3 class="hb-list-title"><a href="{{ r.url }}">{{ r.title }}</a></h3>
+        {% if r.snippet_html %}<p class="hb-excerpt">{{ r.snippet_html | safe }}</p>{% endif %}
+      </article>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
+
+  {% if entry_results %}
+  <section class="hb-stack-3">
+    <h2 class="hb-section-title">文章（{{ entry_results | length }}）</h2>
+    <div class="hb-list">
+      {% for r in entry_results %}
+      <article class="hb-list-row">
+        <div class="hb-meta">
+          {% if r.source %}<span>{% if r.feed_id %}<a href="/entries?feed_id={{ r.feed_id }}" class="hb-source-link">{{ r.source }}</a>{% else %}{{ r.source }}{% endif %}</span>{% endif %}
+          {% if r.date %}<span{% if r.source %} class="hb-dot"{% endif %}>{{ r.date | local_dt }}</span>{% endif %}
+        </div>
+        <h3 class="hb-list-title"><a href="{{ r.url }}">{{ r.title }}</a></h3>
+        {% if r.snippet_html %}<p class="hb-excerpt">{{ r.snippet_html | safe }}</p>{% endif %}
+        {% if r.external_url %}<a href="{{ r.external_url }}" target="_blank" rel="noopener noreferrer" class="hb-muted hb-small hb-source-link">原网页 ↗</a>{% endif %}
+      </article>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
+</div>
+{% endblock %}
