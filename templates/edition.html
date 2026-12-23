@@ -83,11 +83,13 @@
           aria-live="polite"
           {% if not edition_busy and not edition_error %}hidden{% endif %}
         >
-          <span class="hb-progress-dot" aria-hidden="true"></span>
-          <span id="hb-progress-stage">{% if edition_busy %}{{ status.stage or '准备更新' }}{% elif edition_error %}{{ status.last_error }}{% endif %}</span>
-          <button type="button" id="hb-progress-dismiss" class="hb-progress-dismiss" data-action="dismiss-status" aria-label="关闭" {% if not edition_error %}hidden{% endif %}>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
-          </button>
+          <div class="hb-progress-row">
+            <span id="hb-progress-stage">{% if edition_busy %}{{ status.stage or '准备更新' }}{% elif edition_error %}{{ status.last_error }}{% endif %}</span>
+            <button type="button" id="hb-progress-dismiss" class="hb-progress-dismiss" data-action="dismiss-status" aria-label="关闭" {% if not edition_error %}hidden{% endif %}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+          <span class="hb-progress-bar" aria-hidden="true"></span>
         </div>
       </div>
     </div>

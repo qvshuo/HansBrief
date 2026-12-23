@@ -155,6 +155,8 @@ def test_edition_home_search_and_status(tmp_path: Path, tmp_config_path: Path) -
         home_during_ed = client.get("/")
         assert 'class="hb-edition-action"' in home_during_ed.text
         assert 'class="hb-progress-status"' in home_during_ed.text
+        assert 'class="hb-progress-bar"' in home_during_ed.text
+        assert "hb-progress-dot" not in home_during_ed.text
         assert "精选内容" in home_during_ed.text
         assert "hb-progress-steps" not in home_during_ed.text
 

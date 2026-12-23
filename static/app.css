@@ -132,6 +132,7 @@ body { -webkit-font-smoothing: antialiased; }
   border-top: 1px solid var(--border);
 }
 .hb-sticky-actions-inner { display: flex; align-items: center; justify-content: flex-end; gap: var(--hb-space-3); padding-block: var(--hb-space-3); }
+body:has(.hb-sticky-actions) .toaster { bottom: 4.75rem; }
 .hb-field { display: flex; flex-direction: column; gap: var(--hb-space-2); }
 .hb-field > .label { margin: 0; }
 .input[aria-invalid="true"], .textarea[aria-invalid="true"] { border-color: var(--destructive); }
@@ -150,20 +151,23 @@ body { -webkit-font-smoothing: antialiased; }
 .hb-spin-icon { width: var(--hb-text-base); height: var(--hb-text-base); flex-shrink: 0; }
 .hb-btn-refresh[data-busy="true"] .hb-spin-icon { animation: hb-spin 1.4s linear infinite; }
 @keyframes hb-spin { to { transform: rotate(360deg); } }
-.hb-progress-status { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--hb-space-2); font-size: var(--hb-text-sm); line-height: 1.45; color: var(--hb-ink-2); font-variant-numeric: tabular-nums; }
+.hb-progress-status { display: inline-flex; flex-direction: column; align-items: stretch; gap: var(--hb-space-1); min-width: 6.5rem; font-size: var(--hb-text-sm); line-height: 1.45; color: var(--hb-ink-2); font-variant-numeric: tabular-nums; }
+.hb-progress-row { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--hb-space-2); }
 .hb-progress-status.is-error { color: var(--destructive); }
-.hb-progress-dot { position: relative; width: var(--hb-space-2); height: var(--hb-space-2); border-radius: 9999px; background: var(--hb-accent); flex-shrink: 0; }
-.hb-progress-dot::after { content: ""; position: absolute; inset: 0; border-radius: 9999px; background: var(--hb-accent); opacity: 0.45; animation: hb-pulse-ring 1.8s cubic-bezier(0, 0, 0.2, 1) infinite; }
-.hb-progress-status.is-done .hb-progress-dot { background: var(--hb-ink); }
-.hb-progress-status.is-error .hb-progress-dot { background: var(--destructive); }
-.hb-progress-status.is-done .hb-progress-dot::after,
-.hb-progress-status.is-error .hb-progress-dot::after { display: none; }
+.hb-progress-status.is-error .hb-progress-row { justify-content: flex-end; }
+.hb-progress-bar { position: relative; display: block; height: 2px; border-radius: 9999px; background: var(--hb-surface-3); overflow: hidden; }
+.hb-progress-bar::after { content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 42%; border-radius: 9999px; background: var(--hb-ink); animation: hb-bar-slide 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite; }
+.hb-progress-status.is-done .hb-progress-bar { background: var(--hb-ink); }
+.hb-progress-status.is-done .hb-progress-bar::after,
+.hb-progress-status.is-error .hb-progress-bar { display: none; }
 .hb-progress-dismiss { display: inline-flex; align-items: center; justify-content: center; width: var(--hb-space-5); height: var(--hb-space-5); padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--hb-ink-3); cursor: pointer; flex-shrink: 0; }
 .hb-progress-dismiss:hover { background: var(--hb-surface-2); color: var(--hb-ink); }
-@keyframes hb-pulse-ring { 0% { transform: scale(1); opacity: 0.45; } 70%, 100% { transform: scale(2.4); opacity: 0; } }
+@keyframes hb-bar-slide { 0% { transform: translateX(-105%); } 100% { transform: translateX(245%); } }
 @media (prefers-reduced-motion: reduce) {
   .hb-btn-refresh[data-busy="true"] .hb-spin-icon,
-  .hb-progress-dot::after { animation: none; }
+  .hb-progress-bar::after { animation: none; }
+  .hb-progress-bar { background: var(--hb-ink); }
+  .hb-progress-bar::after { display: none; }
 }
 
 .hb-lead { margin: 0; font-size: var(--hb-text-md); line-height: 1.8; color: var(--hb-ink-2); }
@@ -317,7 +321,7 @@ mark { background: var(--hb-accent-soft); color: inherit; padding-inline: var(--
   .hb-main { padding-block: var(--hb-space-6) var(--hb-space-12); }
   .hb-edition-head { padding-bottom: var(--hb-space-4); }
   .hb-edition-action { align-items: flex-start; }
-  .hb-progress-status { justify-content: flex-start; }
+  .hb-progress-status.is-error .hb-progress-row { justify-content: flex-start; }
   .hb-page-header { flex-direction: column; align-items: stretch; gap: var(--hb-space-4); min-height: auto; }
   .hb-edition-meta { flex-direction: column; align-items: flex-start; gap: var(--hb-space-1); }
   .hb-edition-stats::before { display: none; }

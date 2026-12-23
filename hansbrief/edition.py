@@ -411,7 +411,7 @@ def generate_edition(
     cache_hint = f"pool:{','.join(str(i) for i in sorted(pool_ids))}:mem:{memory[0]['edition_id'] if memory else 0}"
 
     if on_progress:
-        on_progress("select", f"精选内容 · {len(pool_rows)} 篇")
+        on_progress("select", "精选内容")
     select_prompt = prompts.get("editorial_select")
     plan = _complete_adaptive(
         llm,
