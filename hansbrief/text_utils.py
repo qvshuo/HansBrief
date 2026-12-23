@@ -2,11 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import html
-import ipaddress
 import re
-import socket
 from datetime import datetime, timezone
-from html.parser import HTMLParser
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import lxml.html
@@ -79,8 +76,7 @@ _SAFE_HTML_TAGS = {
     "tr",
     "ul",
 }
-_VOID_TAGS = {"br", "hr", "img"}
-_DROP_CONTENT_TAGS = {"script", "style", "noscript", "svg", "iframe", "object", "embed", "form"}
+_DROP_CONTENT_TAGS = {"script", "style", "noscript", "svg", "iframe", "object", "form"}
 
 
 _RE_LINE_WS = re.compile(r"[ \t\r\f\v]+")
@@ -226,65 +222,47 @@ def html_to_text(raw_html: str) -> str:
     return _RE_WS.sub(" ", html.unescape(fallback)).strip()
 
 
-class _HTMLSanitizer(HTMLParser):
-    def __init__(self, *, base_url: str = "") -> None:
-        super().__init__(convert_charrefs=True)
-        self._out: list[str] = []
-        self._drop_depth = 0
-        self._base_url = (base_url or "").strip()
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        lower = tag.lower()
-        if lower in _DROP_CONTENT_TAGS:
-            self._drop_depth += 1
-            return
-        if self._drop_depth or lower not in _SAFE_HTML_TAGS:
-            return
-        attr_map = {k.lower(): (v or "") for k, v in attrs}
-        safe_attrs: list[str] = []
-        if lower == "a":
-            href = _resolve_http_url(attr_map.get("href", ""), self._base_url)
-            if href:
-                safe_attrs.extend(
-                    (f'href="{html.escape(href, quote=True)}"', 'target="_blank"', 'rel="noopener noreferrer"')
-                )
-        elif lower == "img":
-            src = _pick_img_src(attr_map, self._base_url)
-            if not src:
-                return
-            safe_attrs.append(f'src="{html.escape(src, quote=True)}"')
-            alt = attr_map.get("alt", "").strip()
-            if alt:
-                safe_attrs.append(f'alt="{html.escape(alt, quote=True)}"')
-            safe_attrs.extend(('loading="lazy"', 'referrerpolicy="no-referrer"'))
-        attr_str = (" " + " ".join(safe_attrs)) if safe_attrs else ""
-        self._out.append(f"<{lower}{attr_str} />" if lower in _VOID_TAGS else f"<{lower}{attr_str}>")
-
-    def handle_endtag(self, tag: str) -> None:
-        lower = tag.lower()
-        if lower in _DROP_CONTENT_TAGS:
-            if self._drop_depth > 0:
-                self._drop_depth -= 1
-            return
-        if self._drop_depth or lower not in _SAFE_HTML_TAGS or lower in _VOID_TAGS:
-            return
-        self._out.append(f"</{lower}>")
-
-    def handle_data(self, data: str) -> None:
-        if not self._drop_depth:
-            self._out.append(html.escape(data, quote=False))
-
-    def get_html(self) -> str:
-        return "".join(self._out).strip()
-
-
 def sanitize_html(raw_html: str, *, base_url: str = "") -> str:
-    if not raw_html:
+    cleaned = (raw_html or "").replace("\x00", "")
+    if not cleaned.strip():
         return ""
-    parser = _HTMLSanitizer(base_url=base_url)
-    parser.feed(raw_html)
-    parser.close()
-    return parser.get_html()
+    resolved_base = (base_url or "").strip()
+    root = lxml.html.fragment_fromstring(cleaned, create_parent="div")
+    for elem in reversed(list(root.iter())[1:]):
+        if not isinstance(elem.tag, str):
+            elem.drop_tree()
+            continue
+        lower = elem.tag.lower()
+        if lower in _DROP_CONTENT_TAGS:
+            elem.drop_tree()
+            continue
+        if lower not in _SAFE_HTML_TAGS:
+            elem.drop_tag()
+            continue
+        if lower == "a":
+            href = _resolve_http_url(elem.attrib.get("href", ""), resolved_base)
+            elem.attrib.clear()
+            if href:
+                elem.attrib["href"] = href
+                elem.attrib["target"] = "_blank"
+                elem.attrib["rel"] = "noopener noreferrer"
+        elif lower == "img":
+            attr_map = {k.lower(): (v or "") for k, v in elem.attrib.items()}
+            src = _pick_img_src(attr_map, resolved_base)
+            if not src:
+                elem.drop_tree()
+                continue
+            alt = attr_map.get("alt", "").strip()
+            elem.attrib.clear()
+            elem.attrib["src"] = src
+            if alt:
+                elem.attrib["alt"] = alt
+            elem.attrib["loading"] = "lazy"
+            elem.attrib["referrerpolicy"] = "no-referrer"
+        else:
+            elem.attrib.clear()
+    serialized = lxml.html.tostring(root, encoding="unicode", method="html")
+    return serialized[5:-6].strip()
 
 
 def split_html_blocks(safe_html: str) -> list[str]:
@@ -302,10 +280,6 @@ def split_html_blocks(safe_html: str) -> list[str]:
         if child.tail and child.tail.strip():
             blocks.append(child.tail.strip())
     return blocks
-
-
-class _BlockedHostError(ValueError):
-    pass
 
 
 def normalize_http_url(url: str) -> str:
@@ -336,42 +310,6 @@ def normalize_http_url(url: str) -> str:
     netloc = f"{host_part}:{port}" if port is not None else host_part
 
     return urlunparse((scheme, netloc, parsed.path or "/", parsed.params, parsed.query, parsed.fragment))
-
-
-def validate_fetch_url(url: str, *, allow_private_network: bool = True) -> str:
-    normalized = normalize_http_url(url)
-    if allow_private_network:
-        return normalized
-
-    parsed = urlparse(normalized)
-    host = (parsed.hostname or "").lower()
-    if host == "localhost" or host.endswith(".local") or host.endswith(".internal"):
-        raise _BlockedHostError("不允许访问内网或本地地址")
-
-    def _check_ip(addr: str) -> None:
-        ip = ipaddress.ip_address(addr)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            raise _BlockedHostError("不允许访问内网或本地地址")
-
-    try:
-        _check_ip(host)
-        return normalized
-    except _BlockedHostError:
-        raise
-    except ValueError:
-        pass
-
-    try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return normalized
-
-    for info in infos:
-        sockaddr = info[4]
-        if sockaddr:
-            _check_ip(str(sockaddr[0]))
-
-    return normalized
 
 
 def canonicalize_url(url: str) -> str:

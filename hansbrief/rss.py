@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import calendar
 import hashlib
+import html
 import json
 import threading
 from dataclasses import dataclass, field
@@ -14,7 +15,6 @@ import httpx
 import lxml.html
 
 from hansbrief.config import (
-    RSS_ALLOW_PRIVATE_NETWORK,
     RSS_MAX_RESPONSE_BYTES,
     RSS_TIMEOUT_SECONDS,
     RSS_USER_AGENT,
@@ -24,7 +24,6 @@ from hansbrief.text_utils import (
     html_to_text,
     normalize_http_url,
     parse_iso_utc,
-    validate_fetch_url,
 )
 
 _FEED_MIME_TYPES = {
@@ -157,10 +156,9 @@ def fetch_url_bytes(
     user_agent: str = "HansBrief/2.0",
     headers: dict[str, str] | None = None,
     transport: httpx.BaseTransport | None = None,
-    allow_private_network: bool = True,
 ) -> tuple[int, bytes, httpx.Headers, str]:
     try:
-        safe_url = validate_fetch_url(url, allow_private_network=allow_private_network)
+        safe_url = normalize_http_url(url)
     except ValueError as exc:
         raise FeedFetchError(str(exc)) from exc
 
@@ -171,8 +169,6 @@ def fetch_url_bytes(
     def _stream(client: httpx.Client) -> tuple[int, bytes, httpx.Headers, str]:
         with client.stream("GET", safe_url, headers=req_headers, timeout=timeout_seconds) as response:
             final_url = str(response.url)
-            if not allow_private_network and final_url != safe_url:
-                validate_fetch_url(final_url, allow_private_network=False)
             if response.status_code == 304:
                 return 304, b"", response.headers, final_url
             response.raise_for_status()
@@ -236,9 +232,11 @@ def _parse_json_feed(raw_bytes: bytes, *, feed_url: str, now_dt: datetime) -> Pa
         content_html = str(item.get("content_html") or "").strip()
         if not content_html:
             content_text = str(item.get("content_text") or "").strip()
-            summary = str(item.get("summary") or "").strip()
-            fallback_text = content_text or summary
-            content_html = f"<p>{fallback_text}</p>" if fallback_text and "<" not in fallback_text else fallback_text
+            if content_text:
+                content_html = f"<p>{html.escape(content_text, quote=False)}</p>"
+            else:
+                summary = str(item.get("summary") or "").strip()
+                content_html = f"<p>{summary}</p>" if summary and "<" not in summary else summary
 
         author_names: list[str] = []
         authors = item.get("authors")
@@ -396,7 +394,6 @@ def fetch_feed(
     now: datetime | None = None,
     timeout_seconds: int = RSS_TIMEOUT_SECONDS,
     max_bytes: int = RSS_MAX_RESPONSE_BYTES,
-    allow_private_network: bool = RSS_ALLOW_PRIVATE_NETWORK,
 ) -> ParsedFeed:
     headers: dict[str, str] = {
         "Accept": "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml;q=0.9, */*;q=0.5"
@@ -413,7 +410,6 @@ def fetch_feed(
         user_agent=RSS_USER_AGENT,
         headers=headers,
         transport=transport,
-        allow_private_network=allow_private_network,
     )
 
     new_etag = resp_headers.get("etag", "").strip()
@@ -451,7 +447,6 @@ def discover_feeds(
     transport: httpx.BaseTransport | None = None,
     timeout_seconds: int = RSS_TIMEOUT_SECONDS,
     max_bytes: int = RSS_MAX_RESPONSE_BYTES,
-    allow_private_network: bool = RSS_ALLOW_PRIVATE_NETWORK,
 ) -> list[DiscoveredFeed]:
     _, raw_bytes, resp_headers, final_url = fetch_url_bytes(
         url,
@@ -459,7 +454,6 @@ def discover_feeds(
         max_bytes=max_bytes,
         user_agent=RSS_USER_AGENT,
         transport=transport,
-        allow_private_network=allow_private_network,
     )
 
     content_type = resp_headers.get("content-type", "").split(";", 1)[0].strip().lower()

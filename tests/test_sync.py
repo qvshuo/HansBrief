@@ -369,6 +369,7 @@ def test_legacy_v5_database_migration(tmp_path) -> None:
         sync_cols = {r["name"] for r in c.execute("PRAGMA table_info(sync_state)").fetchall()}
         assert sync_cols == {"id", "last_sync_at"}
         assert c.execute("SELECT last_sync_at FROM sync_state WHERE id = 1").fetchone()[0] == "2026-12-22T01:00:00Z"
+        assert c.execute("PRAGMA user_version").fetchone()[0] == 1
     db.close()
 
 
@@ -550,3 +551,94 @@ def test_db_read_pool_bounded_and_translation_truncation_bisects(
     assert len(calls) == 3
     assert "<p>第一段</p>" in res_bi["safe_translation_html"]
     assert "<p>第二段</p>" in res_bi["safe_translation_html"]
+
+
+def test_update_feed_rename_reindexes_fts(tmp_db: Database) -> None:
+    from hansbrief.sync import update_feed
+
+    feed = add_feed(tmp_db, feed_url="https://rename.example/rss.xml", title="Old Name")
+    with tmp_db.transaction() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO entries (
+                feed_id, entry_uid, feed_title, url, canonical_url,
+                raw_title, raw_content_html, plain_text, content_hash,
+                language, fulltext_status, published_at, fetched_at
+            ) VALUES (?, 'rn-1', 'Old Name', 'https://rename.example/1', 'https://rename.example/1',
+                      'Release Note', '<p>Body text</p>', 'Body text', 'hrn1',
+                      'other', 'none', '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')
+            """,
+            (feed["feed_id"],),
+        )
+        eid = int(cur.lastrowid)
+        tmp_db.index_entry(conn, eid, is_new=True)
+
+    assert len(tmp_db.search("Old Name", doc_type="entry")) == 1
+    update_feed(tmp_db, feed["feed_id"], title="New Brand")
+    assert tmp_db.search("Old Name", doc_type="entry") == []
+    assert [int(r["doc_id"]) for r in tmp_db.search("New Brand", doc_type="entry")] == [eid]
+
+
+def test_scheduler_job_kind_backoff_and_translator_no_starvation(
+    tmp_db: Database, tmp_config_path, app_config: AppConfig
+) -> None:
+    import asyncio
+    from unittest.mock import patch
+    from hansbrief.scheduler import EditorialScheduler
+
+    sched = EditorialScheduler(tmp_db, tmp_config_path)
+    assert sched._try_start(job="sync", state="syncing", step="sync", stage="正在刷新订阅")
+    assert sched.get_status(app_config)["job"] == "sync"
+    sched._finish(last_result="synced")
+    assert sched.get_status(app_config)["last_result"] == "synced"
+    assert sched.get_status(app_config)["job"] == ""
+
+    with tmp_db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO feeds (feed_id, feed_url, title, created_at, last_seen_at) VALUES (1, 'https://sch.example/rss', 'SCH', '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')"
+        )
+        for i in range(21):
+            conn.execute(
+                """
+                INSERT INTO entries (
+                    feed_id, entry_uid, feed_title, url, canonical_url,
+                    raw_title, raw_content_html, plain_text, content_hash,
+                    language, fulltext_status, published_at, fetched_at
+                ) VALUES (1, ?, 'SCH', ?, ?, ?, '<p>Body</p>', 'Body', ?,
+                          'other', 'none', ?, '2026-12-22T00:00:00Z')
+                """,
+                (
+                    f"u-{i}",
+                    f"https://sch.example/{i}",
+                    f"https://sch.example/{i}",
+                    f"Post {i}",
+                    f"h-sch-{i}",
+                    f"2026-12-22T00:{i:02d}:00+00:00",
+                ),
+            )
+
+    with patch("hansbrief.scheduler.generate_edition", side_effect=RuntimeError("boom")):
+        res = sched._run_edition_sync(False)
+    assert res == {"status": "error"}
+    st = sched.get_status(app_config)
+    assert st["last_result"] == "edition_error"
+    assert st["last_error"] == "更新失败，请稍后重试"
+
+    seen_ids: list[int] = []
+
+    def fake_translate(entry_id: int, _cfg: AppConfig, _llm: LLMClient) -> dict:
+        seen_ids.append(entry_id)
+        if len(seen_ids) <= 20:
+            raise RuntimeError("transient")
+        sched._stop_event.set()
+        return {"source": "llm", "safe_translation_html": "<p>ok</p>"}
+
+    async def run_translator() -> None:
+        sched._stop_event = asyncio.Event()
+        sched._translate_wakeup = asyncio.Event()
+        with patch.object(sched, "_translate_one", side_effect=fake_translate):
+            await sched._translate_loop()
+
+    asyncio.run(run_translator())
+    assert len(seen_ids) == 21
+    assert len(set(seen_ids)) == 21

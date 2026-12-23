@@ -9,10 +9,9 @@ from readability import Document
 from hansbrief.config import (
     FULLTEXT_TIMEOUT_SECONDS,
     FULLTEXT_USER_AGENT,
-    RSS_ALLOW_PRIVATE_NETWORK,
     RSS_MAX_RESPONSE_BYTES,
 )
-from hansbrief.db import Database, json_dumps, json_loads, utc_now_iso
+from hansbrief.db import Database, json_dumps, json_loads
 from hansbrief.rss import FeedFetchError, decode_html_bytes, fetch_url_bytes
 from hansbrief.text_utils import (
     compute_content_hash,
@@ -52,7 +51,6 @@ def fetch_fulltext(
     url: str,
     *,
     transport: httpx.BaseTransport | None = None,
-    allow_private_network: bool = RSS_ALLOW_PRIVATE_NETWORK,
 ) -> tuple[str, str]:
     try:
         _, raw_bytes, resp_headers, final_url = fetch_url_bytes(
@@ -65,7 +63,6 @@ def fetch_fulltext(
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             },
             transport=transport,
-            allow_private_network=allow_private_network,
         )
     except FeedFetchError as exc:
         raise FulltextError(str(exc)) from exc
@@ -79,7 +76,6 @@ def refresh_entry_fulltext(
     entry_id: int,
     *,
     transport: httpx.BaseTransport | None = None,
-    allow_private_network: bool = RSS_ALLOW_PRIVATE_NETWORK,
 ) -> dict[str, Any]:
     with db.read() as conn:
         row = conn.execute("SELECT * FROM entries WHERE id = ?", (entry_id,)).fetchone()
@@ -91,9 +87,7 @@ def refresh_entry_fulltext(
         return {"ok": False, "status": "failed", "updated": False, "error": "该文章没有原网页链接"}
 
     try:
-        safe_html, scraped_plain = fetch_fulltext(
-            url, transport=transport, allow_private_network=allow_private_network
-        )
+        safe_html, scraped_plain = fetch_fulltext(url, transport=transport)
     except Exception as exc:
         logger.debug("Fulltext fetch failed for entry %s (%s): %s", entry_id, url, exc)
         meta = json_loads(row["raw_meta_json"], {})

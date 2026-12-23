@@ -55,10 +55,10 @@
             </div>
           </td>
           <td class="hb-muted hb-tabular"><a href="/entries?feed_id={{ f.feed_id }}" class="hb-source-link">{{ f.entry_count }} 篇</a></td>
-          <td data-label="获取全文">
+          <td>
             <input type="checkbox" role="switch" class="input" data-action="feed-fulltext" data-feed-id="{{ f.feed_id }}" {% if f.fetch_fulltext %}checked{% endif %} aria-label="获取全文 {{ f.title or f.feed_url }}" />
           </td>
-          <td data-label="启用">
+          <td>
             <input type="checkbox" role="switch" class="input" data-action="feed-enabled" data-feed-id="{{ f.feed_id }}" {% if f.enabled %}checked{% endif %} aria-label="启用 {{ f.title or f.feed_url }}" />
           </td>
           <td class="hb-align-right">

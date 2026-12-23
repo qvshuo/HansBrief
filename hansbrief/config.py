@@ -21,7 +21,6 @@ RSS_USER_AGENT = "HansBrief/2.0 (+https://github.com/qvshuo/HansBrief)"
 RSS_INITIAL_LOOKBACK_HOURS = 168
 RSS_MAX_ENTRIES_INITIAL = 8
 RSS_MAX_ARTICLE_AGE_DAYS = 14
-RSS_ALLOW_PRIVATE_NETWORK = True
 
 FULLTEXT_TIMEOUT_SECONDS = 20
 FULLTEXT_USER_AGENT = (
@@ -67,9 +66,6 @@ class LLMProfile(BaseModel):
     def _clean_text(cls, value: str) -> str:
         return value.strip()
 
-    def resolve_api_key(self) -> str:
-        return self.api_key.strip()
-
 
 _TRANSLATE_TASKS = frozenset({"translate_content", "translate_title"})
 
@@ -99,7 +95,7 @@ class LLMConfig(BaseModel):
     @field_validator("general")
     @classmethod
     def _validate_general(cls, profile: LLMProfile) -> LLMProfile:
-        if not (profile.base_url or profile.model or profile.resolve_api_key()):
+        if not (profile.base_url or profile.model or profile.api_key):
             return profile
         if not profile.base_url:
             raise ValueError("通用模型接口地址不能为空")
@@ -111,7 +107,7 @@ class LLMConfig(BaseModel):
         return bool(
             self.translate.base_url.strip()
             and self.translate.model.strip()
-            and self.translate.resolve_api_key()
+            and self.translate.api_key
         )
 
     def get_profile(self, task_name: str | None = None) -> LLMProfile:
@@ -171,16 +167,13 @@ class AppConfig(BaseModel):
 
     def secret_status(self) -> dict[str, bool]:
         return {
-            "general": bool(self.llm.general.resolve_api_key()),
-            "translate": bool(self.llm.translate.resolve_api_key()),
+            "general": bool(self.llm.general.api_key),
+            "translate": bool(self.llm.translate.api_key),
         }
-
-    def storage_dict(self) -> dict[str, Any]:
-        return self.model_dump(mode="json")
 
     def is_llm_ready(self, task_name: str | None = None) -> bool:
         profile = self.llm.get_profile(task_name)
-        return bool(profile.base_url and profile.model and profile.resolve_api_key())
+        return bool(profile.base_url and profile.model and profile.api_key)
 
 
 _CONFIG_CACHE_LOCK = threading.Lock()
@@ -209,7 +202,7 @@ def _load_config_unlocked(target: Path) -> AppConfig:
 
 def _save_config_unlocked(config: AppConfig, target: Path) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(config.storage_dict(), ensure_ascii=False, indent=2) + "\n"
+    payload = json.dumps(config.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=str(target.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -248,6 +241,6 @@ def update_config(mutator: Callable[[AppConfig], None], path: Path | None = None
         current = _load_config_unlocked(target)
         draft = current.model_copy(deep=True)
         mutator(draft)
-        validated = AppConfig.model_validate(draft.storage_dict())
+        validated = AppConfig.model_validate(draft.model_dump(mode="json"))
         _save_config_unlocked(validated, target)
         return validated

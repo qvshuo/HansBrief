@@ -1,17 +1,13 @@
 from __future__ import annotations
 
-import json
-from datetime import datetime, timezone
-
 import httpx
 
-from hansbrief.config import AppConfig
 from hansbrief.db import Database
 from hansbrief.fulltext import extract_fulltext_from_html, refresh_entry_fulltext
 
 
 def test_refresh_entry_fulltext_fetches_and_clears_translation(
-    tmp_db: Database, app_config: AppConfig
+    tmp_db: Database,
 ) -> None:
     with tmp_db.transaction() as conn:
         conn.execute(

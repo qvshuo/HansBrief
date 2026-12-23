@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-from hansbrief.config import AppConfig
 from hansbrief.db import Database
 from hansbrief.opml import export_opml, import_opml
 
 
-def test_import_real_user_opml_idn_and_roundtrip(tmp_db: Database, app_config: AppConfig) -> None:
+def test_import_real_user_opml_idn_and_roundtrip(tmp_db: Database) -> None:
     sample_opml = """<?xml version="1.0" encoding="UTF-8"?>
 <opml version="2.0" xmlns:miniflux="https://miniflux.app/opml">
   <head><title>Miniflux</title></head>
@@ -35,7 +34,7 @@ def test_import_real_user_opml_idn_and_roundtrip(tmp_db: Database, app_config: A
     assert res_again["skipped"] == 4
 
 
-def test_import_opml_nested_folders_flattened_and_invalid_urls(tmp_db: Database, app_config: AppConfig) -> None:
+def test_import_opml_nested_folders_flattened_and_invalid_urls(tmp_db: Database) -> None:
     xml = """<?xml version="1.0" encoding="UTF-8"?>
     <opml version="2.0"><body>
       <outline text="Tech"><outline text="Linux">

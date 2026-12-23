@@ -11,6 +11,8 @@ from typing import Any, Iterator
 
 from hansbrief.text_utils import build_fts_query, tokenize_for_search
 
+_SCHEMA_VERSION = 1
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -296,11 +298,22 @@ class Database:
 
     def initialize(self) -> None:
         with self.transaction() as conn:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version >= _SCHEMA_VERSION:
+                return
+            has_existing_entries = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entries'"
+                ).fetchone()
+                is not None
+            )
             for stmt in SCHEMA_TABLE_STATEMENTS:
                 conn.execute(stmt)
-            _migrate_legacy_schema(conn)
+            if has_existing_entries:
+                _migrate_legacy_schema(conn)
             for stmt in SCHEMA_INDEX_STATEMENTS:
                 conn.execute(stmt)
+            conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:

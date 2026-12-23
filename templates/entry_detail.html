@@ -102,9 +102,7 @@
           <div class="hb-mini-timeline-node {% if loop.first %}is-latest{% endif %}">
             <span class="hb-tabular">{{ src.published_at | local_dt }}</span>
             {% if is_multi_feed %}<span>{% if src.feed_id %}<a href="/entries?feed_id={{ src.feed_id }}" class="hb-source-link">{{ src.feed_title }}</a>{% else %}{{ src.feed_title }}{% endif %}</span>{% endif %}
-            {% if src.entry_id %}
-            <a href="/entries/{{ src.entry_id }}">{{ src.title }}</a>
-            {% elif src.url %}
+            {% if src.url %}
             <a href="{{ src.url }}" target="_blank" rel="noopener noreferrer">{{ src.title }} ↗</a>
             {% else %}
             <span>{{ src.title }}</span>
@@ -121,7 +119,7 @@
       {% if is_multi_source %}
       <div class="hb-source-list">
         {% for se in source_entries %}
-        <section id="source-entry-{{ se.id }}" class="hb-stack-4">
+        <section class="hb-stack-4">
           <header class="hb-stack-2">
             <div class="hb-source-head">
               <div class="hb-meta">

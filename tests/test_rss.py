@@ -6,21 +6,20 @@ from datetime import datetime, timezone
 import httpx
 import pytest
 
-from hansbrief.config import AppConfig
 from hansbrief.rss import FeedFetchError, discover_feeds, fetch_feed, parse_feed_bytes
-from hansbrief.text_utils import normalize_http_url, validate_fetch_url
+from hansbrief.text_utils import normalize_http_url
 
 
-def test_normalize_percent_encoded_idn_and_ssrf_guard() -> None:
+def test_normalize_percent_encoded_idn() -> None:
     norm = normalize_http_url("https://%E3%83%9E%E3%83%AA%E3%82%A6%E3%82%B9.com/index.xml")
     assert norm == "https://xn--gckvb8fzb.com/index.xml"
     assert normalize_http_url("https://example.com:443/feed") == "https://example.com/feed"
+    assert normalize_http_url("http://rsshub:1200/test") == "http://rsshub:1200/test"
 
     with pytest.raises(ValueError):
-        validate_fetch_url("http://127.0.0.1:8080/rss", allow_private_network=False)
+        normalize_http_url("javascript:alert(1)")
     with pytest.raises(ValueError):
-        validate_fetch_url("http://localhost/rss", allow_private_network=False)
-    assert validate_fetch_url("http://rsshub:1200/test", allow_private_network=True) == "http://rsshub:1200/test"
+        normalize_http_url("ftp://example.com/feed")
 
 
 def test_parse_rss_atom_json_feed_and_relative_links() -> None:
@@ -86,6 +85,25 @@ def test_parse_rss_atom_json_feed_and_relative_links() -> None:
     )
     assert parsed_jf.title == "Sample JSON Feed"
     assert parsed_jf.entries[0].url == "https://jf.example/p/1"
+
+    jf_text_bytes = json.dumps(
+        {
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": "Text JSON Feed",
+            "items": [
+                {
+                    "id": "jf-text-1",
+                    "url": "https://jf.example/p/2",
+                    "title": "Escaped Text",
+                    "content_text": "Use std::vector<int> when a < b.",
+                }
+            ],
+        }
+    ).encode("utf-8")
+    parsed_text_jf = parse_feed_bytes(
+        jf_text_bytes, feed_url="https://jf.example/text.json", content_type="application/feed+json", now=now
+    )
+    assert parsed_text_jf.entries[0].content_html == "<p>Use std::vector&lt;int&gt; when a &lt; b.</p>"
 
 
 def test_fetch_conditional_304_max_bytes_and_autodiscover() -> None:

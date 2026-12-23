@@ -559,6 +559,7 @@ def generate_edition(
     )
 
     selected_entry_ids: set[int] = set()
+    used_pass2_ids: set[int] = set()
     hydrated_groups: list[dict[str, Any]] = []
     all_items_flat: list[dict[str, Any]] = []
     single_zh_titles: dict[int, str] = {}
@@ -571,8 +572,9 @@ def generate_edition(
             seen_urls: set[str] = set()
             valid_eids: list[int] = []
             for eid in it.entry_ids:
-                if eid not in pool_by_id:
+                if eid not in pool_by_id or eid in used_pass2_ids:
                     continue
+                used_pass2_ids.add(eid)
                 valid_eids.append(eid)
                 selected_entry_ids.add(eid)
                 src_row = pool_by_id[eid]

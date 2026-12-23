@@ -13,7 +13,7 @@ from hansbrief.actions import translate_entry_full
 from hansbrief.config import AppConfig, load_config
 from hansbrief.db import Database, utc_now_iso
 from hansbrief.edition import count_unbriefed_entries, generate_edition
-from hansbrief.llm import LLMClient, LLMContextLengthError
+from hansbrief.llm import LLMClient, LLMContextLengthError, LLMError
 from hansbrief.prompts import PromptLoader
 from hansbrief.text_utils import sanitize_html
 
@@ -198,7 +198,6 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
                         "entry_ids": [eid_follow],
                         "prior_edition_id": ed1_id,
                         "working_angle": "反例复现",
-                        "need_fulltext_entry_ids": [],
                     }
                 ]
             }
@@ -250,12 +249,14 @@ def test_translate_adaptive_and_config(
     assert empty_cfg.llm.general.base_url == ""
     assert empty_cfg.llm.general.model == ""
     assert empty_cfg.is_llm_ready() is False
-    bad = app_config.storage_dict()
+    bad = app_config.model_dump(mode="json")
     bad["llm"]["general"]["model"] = "  "
     with pytest.raises(ValidationError):
         AppConfig.model_validate(bad)
 
     assert "javascript:" not in sanitize_html('<a href="javascript:alert(1)">x</a>')
+    sanitized_embed = sanitize_html('<p>Before</p><embed src="https://x.test/a.swf"><p>After <b>bold</p>')
+    assert "<p>Before</p>" in sanitized_embed and "After <b>bold</b>" in sanitized_embed and "<embed" not in sanitized_embed
 
     hero_img = '<figure><a href="https://img.test/hero-full.jpg"><img src="https://img.test/hero.jpg" alt="Hero" /></a><figcaption>Caption one.</figcaption></figure>'
     code_block = '<pre><code>SELECT 1;\n-- unchanged</code></pre>'
@@ -336,7 +337,7 @@ def test_translate_adaptive_and_config(
             schema_cls=Out,
         )
 
-    assert load_config(tmp_config_path).llm.general.resolve_api_key() == "test-llm-secret-key"
+    assert load_config(tmp_config_path).llm.general.api_key == "test-llm-secret-key"
     dest = tmp_db.backup_to(tmp_config_path.parent / "bak.db")
     conn = sqlite3.connect(str(dest))
     try:
@@ -631,11 +632,46 @@ def test_llm_streaming_sse_and_fallback(
     assert res_fb.answer == "fallback"
     assert seen_streams == [True, False]
 
+    attempts_401 = 0
+
+    def unauthorized_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal attempts_401
+        attempts_401 += 1
+        return httpx.Response(401, json={"error": {"message": "invalid api key"}})
+
+    llm_401 = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(unauthorized_handler))
+    with pytest.raises(LLMError, match="API 密钥无效"):
+        llm_401.complete_text(
+            task_name="translate_title",
+            system_prompt="s",
+            user_prompt="u401",
+            prompt_version="v1",
+        )
+    assert attempts_401 == 1
+
+    attempts_503 = 0
+
+    def retry_503_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal attempts_503
+        attempts_503 += 1
+        if attempts_503 == 1:
+            return httpx.Response(503, text="temporarily unavailable")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "恢复"}}]})
+
+    llm_503 = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(retry_503_handler))
+    res_503, _ = llm_503.complete_text(
+        task_name="translate_title",
+        system_prompt="s",
+        user_prompt="u503",
+        prompt_version="v1",
+    )
+    assert res_503 == "恢复" and attempts_503 == 2
+
 
 def test_pipeline_guardrails_neardup_interleave_ids_and_groups(
     tmp_db: Database, app_config: AppConfig
 ) -> None:
-    from hansbrief.edition import _dedup_near_duplicates, _load_stratified_pool, _strip_internal_ids
+    from hansbrief.edition import _load_stratified_pool, _strip_internal_ids
 
     assert _strip_internal_ids("修复漏洞 [entry_id=12] (entry 34) [#56]") == "修复漏洞"
     assert _strip_internal_ids("issue #123 remains open") == "issue #123 remains open"
@@ -721,7 +757,17 @@ def test_pipeline_guardrails_neardup_interleave_ids_and_groups(
                                 "facts": [],
                                 "divergence": "",
                                 "entry_ids": [reprint_b],
-                            }
+                            },
+                            {
+                                "depth": "pulse",
+                                "title": "重复引用应去重",
+                                "summary": "不应出现。",
+                                "signal_score": 80,
+                                "confidence_score": 90,
+                                "facts": [],
+                                "divergence": "",
+                                "entry_ids": [reprint_b],
+                            },
                         ],
                     },
                 ],
@@ -739,6 +785,7 @@ def test_pipeline_guardrails_neardup_interleave_ids_and_groups(
     ed = res["edition"]
     assert "entry" not in ed["title"] and "entry_id" not in ed["lead"]
     assert [g["theme"] for g in ed["groups"]] == ["Major", "Minor"]
+    assert len(ed["groups"][0]["items"]) == 1
     minor_item = ed["groups"][1]["items"][0]
     assert minor_item["depth"] == "pulse"
     assert "[#" not in minor_item["title"] and "entry" not in minor_item["summary"]

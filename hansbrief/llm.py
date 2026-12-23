@@ -56,18 +56,21 @@ def _is_context_length_error(status_code: int, text: str) -> bool:
     return any(pat in low for pat in _CONTEXT_ERROR_PATTERNS)
 
 
+def _describe_http_status(status: int) -> str:
+    if status in {401, 403}:
+        return "API 密钥无效或无权限"
+    if status == 404:
+        return "接口地址或模型名称无效"
+    if status == 429:
+        return "请求过于频繁，请稍后重试"
+    if status >= 500:
+        return "模型服务暂时不可用，请稍后重试"
+    return f"模型接口返回异常（HTTP {status}）"
+
+
 def _describe_request_error(exc: Exception | None) -> str:
     if isinstance(exc, httpx.HTTPStatusError):
-        status = exc.response.status_code
-        if status in {401, 403}:
-            return "API 密钥无效或无权限"
-        if status == 404:
-            return "接口地址或模型名称无效"
-        if status == 429:
-            return "请求过于频繁，请稍后重试"
-        if status >= 500:
-            return "模型服务暂时不可用，请稍后重试"
-        return f"模型接口返回异常（HTTP {status}）"
+        return _describe_http_status(exc.response.status_code)
     if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
         return "无法连接到模型接口，请检查接口地址与网络"
     return "模型请求失败，请检查接口地址与网络"
@@ -206,7 +209,7 @@ class LLMClient:
         on_stream_progress: Callable[[int, int], None] | None = None,
         timeout_override: int | None = None,
     ) -> tuple[str, int | None, int | None]:
-        api_key = profile.resolve_api_key()
+        api_key = profile.api_key
         if not profile.base_url or not api_key:
             raise LLMError("请先前往「设置」填写 API 密钥")
 
@@ -285,7 +288,7 @@ class LLMClient:
                         if _is_context_length_error(response.status_code, err_text):
                             raise LLMContextLengthError("内容过长，超出模型上下文限制")
 
-                        response.raise_for_status()
+                        raise LLMError(_describe_http_status(response.status_code))
 
                     content_type = (response.headers.get("content-type") or "").lower()
                     finish_reason: str | None = None

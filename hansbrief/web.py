@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -28,8 +29,8 @@ from hansbrief.config import (
     update_config,
 )
 from hansbrief.db import Database, json_loads
-from hansbrief.fulltext import refresh_entry_fulltext
-from hansbrief.llm import LLMClient
+from hansbrief.fulltext import FulltextError, refresh_entry_fulltext
+from hansbrief.llm import LLMClient, LLMError
 from hansbrief.opml import export_opml, import_opml
 from hansbrief.prompts import PromptLoader
 from hansbrief.rss import FeedFetchError, close_shared_client, discover_feeds
@@ -49,7 +50,6 @@ _FULLTEXT_STATUS_ZH = {
     "none": "",
     "fetched": "全文",
     "failed": "获取失败",
-    "skipped": "",
 }
 
 
@@ -233,9 +233,32 @@ def _render_edition_page(request: Request, edition_id: int | None) -> HTMLRespon
     ]
     option_ids = [int(r["id"]) for r in all_rows]
     current_id = edition_data["id"] if edition_data else None
-    idx = option_ids.index(current_id) if current_id in option_ids else -1
-    prev_edition_id = option_ids[idx + 1] if 0 <= idx < len(option_ids) - 1 else None
-    next_edition_id = option_ids[idx - 1] if idx > 0 else None
+    if current_id is not None and current_id in option_ids:
+        idx = option_ids.index(current_id)
+        prev_edition_id = option_ids[idx + 1] if idx < len(option_ids) - 1 else None
+        next_edition_id = option_ids[idx - 1] if idx > 0 else None
+    elif edition_data is not None:
+        current_no = int(edition_data["edition_no"])
+        edition_options.append(
+            (
+                str(current_id),
+                f"第 {current_no} 期 · {format_local_date(edition_data['created_at'], tz, with_weekday=False)}",
+            )
+        )
+        with db.read() as conn:
+            prev_row = conn.execute(
+                "SELECT id FROM editions WHERE edition_no < ? ORDER BY edition_no DESC LIMIT 1",
+                (current_no,),
+            ).fetchone()
+            next_row = conn.execute(
+                "SELECT id FROM editions WHERE edition_no > ? ORDER BY edition_no ASC LIMIT 1",
+                (current_no,),
+            ).fetchone()
+        prev_edition_id = int(prev_row["id"]) if prev_row else None
+        next_edition_id = int(next_row["id"]) if next_row else None
+    else:
+        prev_edition_id = None
+        next_edition_id = None
 
     status = scheduler.get_status(config)
     page_title = (
@@ -595,8 +618,11 @@ def _register_api(app: FastAPI) -> None:
             return JSONResponse({"ok": True, "secret_status": validated.secret_status()})
         except ValidationError as exc:
             return JSONResponse({"ok": False, "error": _format_validation_error(exc)}, status_code=422)
-        except Exception as exc:
+        except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception:
+            logger.exception("Failed to save settings")
+            return JSONResponse({"ok": False, "error": "保存失败，请稍后重试"}, status_code=500)
 
     @app.post("/api/feeds/discover")
     def api_discover_feeds(body: FeedDiscoverRequest) -> JSONResponse:
@@ -748,9 +774,12 @@ def _register_api(app: FastAPI) -> None:
     def api_test_llm(request: Request, body: TestLLMRequest) -> JSONResponse:
         config = _get_config(request.app)
         base_profile = config.llm.general if body.profile == "general" else config.llm.translate
-        merged = base_profile.model_validate(_resolve_profile(base_profile, body))
+        try:
+            merged = base_profile.model_validate(_resolve_profile(base_profile, body))
+        except ValidationError as exc:
+            return JSONResponse({"ok": False, "error": _format_validation_error(exc)}, status_code=422)
         label = "翻译模型" if body.profile == "translate" else "通用模型"
-        if not (merged.base_url and merged.model and merged.resolve_api_key()):
+        if not (merged.base_url and merged.model and merged.api_key):
             return JSONResponse(
                 {"ok": False, "error": f"请完整填写{label}的接口地址、模型名称与 API 密钥"},
                 status_code=400,
@@ -759,8 +788,11 @@ def _register_api(app: FastAPI) -> None:
         client = LLMClient(request.app.state.db, config)
         try:
             return JSONResponse(client.test_profile(body.profile, override_profile=merged))
-        except Exception as exc:
+        except LLMError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception:
+            logger.exception("LLM connection test failed")
+            return JSONResponse({"ok": False, "error": "连接测试失败，请稍后重试"}, status_code=400)
         finally:
             client.close()
 
@@ -773,8 +805,11 @@ def _register_api(app: FastAPI) -> None:
             return JSONResponse({"ok": True, "started": True})
         try:
             return JSONResponse({"ok": True, **sync_feeds(request.app.state.db, force=force).__dict__})
-        except Exception as exc:
+        except (FeedFetchError, ValueError) as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+        except Exception:
+            logger.exception("Feed sync failed")
+            return JSONResponse({"ok": False, "error": "刷新失败，请稍后重试"}, status_code=500)
 
     @app.post("/api/entries/{entry_id}/fetch-fulltext")
     def api_fetch_entry_fulltext(request: Request, entry_id: int) -> JSONResponse:
@@ -785,8 +820,11 @@ def _register_api(app: FastAPI) -> None:
             return JSONResponse(res, status_code=200 if res.get("ok") else 400)
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
-        except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+        except FulltextError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception:
+            logger.exception("Fulltext fetch failed for entry %s", entry_id)
+            return JSONResponse({"ok": False, "error": "未能获取全文，请稍后重试"}, status_code=500)
 
     @app.get("/api/entries/{entry_id}/translation")
     def api_get_entry_translation(request: Request, entry_id: int) -> JSONResponse:
@@ -824,8 +862,11 @@ def _register_api(app: FastAPI) -> None:
             )
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
-        except Exception as exc:
+        except LLMError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+        except Exception:
+            logger.exception("Translation failed for entry %s", entry_id)
+            return JSONResponse({"ok": False, "error": "未能生成译文，请稍后重试"}, status_code=500)
         finally:
             llm.close()
 
@@ -857,6 +898,11 @@ def create_app(
             db.close()
 
     app = FastAPI(title="HansBrief", lifespan=lifespan)
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_request_validation_error(_req: Request, _exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse({"ok": False, "error": "请求参数格式不正确"}, status_code=422)
+
     root = _project_root()
     templates = Jinja2Templates(directory=str(root / "templates"))
     hasher = hashlib.sha256()

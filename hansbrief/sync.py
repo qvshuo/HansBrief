@@ -12,7 +12,6 @@ from typing import Any
 import httpx
 
 from hansbrief.config import (
-    RSS_ALLOW_PRIVATE_NETWORK,
     RSS_FETCH_CONCURRENCY,
     RSS_INITIAL_LOOKBACK_HOURS,
     RSS_MAX_ARTICLE_AGE_DAYS,
@@ -172,6 +171,20 @@ def update_feed(
                 "UPDATE entries SET feed_title = ? WHERE feed_id = ?",
                 (new_title_for_entries, feed_id),
             )
+            entry_rows = conn.execute(
+                "SELECT id, raw_title, zh_title, plain_text, author FROM entries WHERE feed_id = ?",
+                (feed_id,),
+            ).fetchall()
+            for r in entry_rows:
+                db.index_entry(
+                    conn,
+                    int(r["id"]),
+                    raw_title=r["raw_title"],
+                    zh_title=r["zh_title"],
+                    plain_text=r["plain_text"],
+                    feed_title=new_title_for_entries,
+                    author=r["author"],
+                )
         row = conn.execute("SELECT * FROM feeds WHERE feed_id = ?", (feed_id,)).fetchone()
     return dict(row)
 
@@ -186,7 +199,6 @@ def _ingest_feed_entries(
     max_entries_initial: int = RSS_MAX_ENTRIES_INITIAL,
     max_article_age_days: int = RSS_MAX_ARTICLE_AGE_DAYS,
     fulltext_transport: httpx.BaseTransport | None = None,
-    allow_private_network: bool = RSS_ALLOW_PRIVATE_NETWORK,
 ) -> tuple[int, int]:
     now_iso = now_dt.isoformat(timespec="seconds")
     feed_id = int(feed_row["feed_id"])
@@ -398,7 +410,6 @@ def _ingest_feed_entries(
                     db,
                     eid,
                     transport=fulltext_transport,
-                    allow_private_network=allow_private_network,
                 )
                 for eid in new_eligible_ids
             ]
@@ -454,7 +465,6 @@ def sync_feeds(
     initial_lookback_hours: int = RSS_INITIAL_LOOKBACK_HOURS,
     max_entries_initial: int = RSS_MAX_ENTRIES_INITIAL,
     max_article_age_days: int = RSS_MAX_ARTICLE_AGE_DAYS,
-    allow_private_network: bool = RSS_ALLOW_PRIVATE_NETWORK,
 ) -> SyncResult:
     now_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_iso = now_dt.isoformat(timespec="seconds")
@@ -512,7 +522,6 @@ def sync_feeds(
                     last_modified="" if force else (fresh["last_modified"] or ""),
                     transport=transport,
                     now=now_dt,
-                    allow_private_network=allow_private_network,
                 )
             except Exception as exc:
                 _record_feed_error(db, fresh, exc, now_dt)
@@ -526,7 +535,6 @@ def sync_feeds(
                 max_entries_initial=max_entries_initial,
                 max_article_age_days=max_article_age_days,
                 fulltext_transport=fulltext_transport,
-                allow_private_network=allow_private_network,
             )
             fetched = 0 if parsed.not_modified else len(parsed.entries)
             return True, parsed.not_modified, fetched, ins, seeded

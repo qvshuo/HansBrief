@@ -57,40 +57,42 @@
         {% endif %}
       </div>
 
+      {% set edition_busy = status.job == 'edition' and status.state != 'idle' %}
+      {% set edition_error = status.state == 'idle' and status.last_error and status.last_result == 'edition_error' %}
       <button
         type="button"
         class="btn hb-btn-refresh"
         {% if edition %}data-variant="outline"{% endif %}
         data-action="generate-edition"
         data-idle-label="{{ '更新日报' if edition else '生成日报' }}"
-        data-busy="{{ 'true' if status.state != 'idle' else 'false' }}"
-        {% if status.state != 'idle' %}disabled{% endif %}
+        data-busy="{{ 'true' if edition_busy else 'false' }}"
+        {% if edition_busy %}disabled{% endif %}
       >
         <svg class="hb-spin-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 12a9 9 0 1 1-2.64-6.36" />
           <path d="M21 3v6h-6" />
         </svg>
-        <span class="hb-btn-label">{% if status.state != 'idle' %}更新中{% elif edition %}更新日报{% else %}生成日报{% endif %}</span>
+        <span class="hb-btn-label">{% if edition_busy %}更新中{% elif edition %}更新日报{% else %}生成日报{% endif %}</span>
       </button>
     </div>
   </div>
 
   <section
     id="hb-progress-strip"
-    class="hb-progress-strip{% if status.state == 'idle' and status.last_error %} is-error{% endif %}"
+    class="hb-progress-strip{% if edition_error %} is-error{% endif %}"
     role="status"
     aria-live="polite"
-    data-started-at="{{ status.started_at or '' }}"
-    {% if status.state == 'idle' and not status.last_error %}hidden{% endif %}
+    data-started-at="{{ status.started_at if edition_busy else '' }}"
+    {% if not edition_busy and not edition_error %}hidden{% endif %}
   >
     <div class="hb-progress-head">
       <div class="hb-progress-label">
         <span class="hb-progress-dot" aria-hidden="true"></span>
-        <span id="hb-progress-stage">{% if status.state != 'idle' %}{{ status.stage or '正在更新' }}{% elif status.last_error %}{{ status.last_error }}{% endif %}</span>
+        <span id="hb-progress-stage">{% if edition_busy %}{{ status.stage or '正在更新' }}{% elif edition_error %}{{ status.last_error }}{% endif %}</span>
       </div>
       <div class="hb-progress-right">
-        <span id="hb-progress-elapsed" class="hb-tabular hb-caption hb-muted" {% if status.state == 'idle' %}hidden{% endif %}>0:00</span>
-        <div id="hb-progress-error-actions" class="hb-progress-actions" {% if not (status.state == 'idle' and status.last_error) %}hidden{% endif %}>
+        <span id="hb-progress-elapsed" class="hb-tabular hb-caption hb-muted" {% if not edition_busy %}hidden{% endif %}>0:00</span>
+        <div id="hb-progress-error-actions" class="hb-progress-actions" {% if not edition_error %}hidden{% endif %}>
           <button type="button" class="btn" data-variant="outline" data-size="sm" data-action="retry-edition">重试</button>
           <button type="button" class="btn" data-variant="ghost" data-size="icon-sm" data-action="dismiss-status" aria-label="关闭">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -102,7 +104,7 @@
       id="hb-progress-steps"
       class="hb-progress-steps"
       aria-label="更新进度"
-      {% if status.state == 'idle' %}hidden{% endif %}
+      {% if not edition_busy %}hidden{% endif %}
     >
       {% set step_labels = ['刷新', '精选', '撰写'] %}
       {% for lbl in step_labels %}

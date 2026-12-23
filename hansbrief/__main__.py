@@ -70,18 +70,17 @@ def main(argv: list[str] | None = None) -> int:
     config_path = (args.config or default_config_path()).resolve()
     db_path = (args.db or default_db_path()).resolve()
 
+    if cmd == "serve":
+        app = create_app(db_path=db_path, config_path=config_path)
+        host = getattr(args, "host", "127.0.0.1")
+        port = getattr(args, "port", 5835)
+        uvicorn.run(app, host=host, port=port, log_level="info")
+        return 0
+
     db = Database(db_path)
     db.initialize()
 
     try:
-        if cmd == "serve":
-            db.close()
-            app = create_app(db_path=db_path, config_path=config_path)
-            host = getattr(args, "host", "127.0.0.1")
-            port = getattr(args, "port", 5835)
-            uvicorn.run(app, host=host, port=port, log_level="info")
-            return 0
-
         config = load_config(config_path)
 
         if cmd == "sync":

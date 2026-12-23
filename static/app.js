@@ -5,9 +5,13 @@
     const opts = body !== undefined
       ? { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
       : { method };
-    const resp = await fetch(url, opts);
-    const data = await resp.json().catch(() => ({ ok: false, error: resp.statusText }));
-    return { ok: resp.ok && data.ok !== false, status: resp.status, data };
+    try {
+      const resp = await fetch(url, opts);
+      const data = await resp.json().catch(() => ({ ok: false, error: resp.statusText || "请求失败" }));
+      return { ok: resp.ok && data.ok !== false, status: resp.status, data };
+    } catch (_) {
+      return { ok: false, status: 0, data: { ok: false, error: "网络连接失败，请稍后重试" } };
+    }
   }
   const postJSON = (url, body = {}) => requestJSON("POST", url, body);
 
@@ -192,17 +196,21 @@
         return;
       }
       stopAll();
-      if (st.last_error) {
+      if (st.last_error && st.last_result === "edition_error") {
         setRefreshBtn(btn, false);
         updateStrip(strip, { mode: "error", stageText: st.last_error });
       } else if (st.last_result === "empty" || st.last_result === "no_signal") {
         setRefreshBtn(btn, false);
         updateStrip(strip, { mode: "hidden" });
         notify(st.last_result === "empty" ? "暂无新内容" : "暂无可入选的新内容", "info");
-      } else {
+      } else if (st.last_result === "ready") {
         updateStrip(strip, { mode: "done", stageText: "日报已生成", stepIndex: 4 });
         const target = st.latest_edition_id ? `/editions/${st.latest_edition_id}` : "/";
         setTimeout(() => { window.location.href = target; }, 350);
+      } else {
+        setRefreshBtn(btn, false);
+        updateStrip(strip, { mode: "hidden" });
+        if (st.last_result === "sync_error") notify(st.last_error || "刷新失败", "error");
       }
     };
     editionPoller = createPoller(tick, 1000);
@@ -318,7 +326,7 @@
             watchTranslation(eid, { graceTicks: 2 });
           }
           notify("已获取全文", "success");
-        } else notify(res.ok ? (res.data.message || "已是完整内容") : (res.data.error || "未能获取全文"), res.ok ? "info" : "error");
+        } else notify(res.data.error || "未能获取全文", "error");
         return;
       }
 
@@ -375,7 +383,6 @@
     });
 
     document.addEventListener("change", async (e) => {
-      if (e.target.matches("[data-auto-submit='true']")) { e.target.form?.submit(); return; }
       const ed = e.target.closest(".select[data-action='switch-edition']");
       if (ed) { const id = readSelectValue(ed, e); if (id) location.href = `/editions/${encodeURIComponent(id)}`; return; }
       const ft = e.target.closest("[data-action='feed-fulltext']");
@@ -445,17 +452,9 @@
       if (!urlVal()) return notify("请输入链接", "error");
       const addBtn = document.querySelector("button[form='add-feed-form']");
       if (addBtn?.disabled) return;
-      const orig = addBtn ? addBtn.textContent : "";
-      if (addBtn) { addBtn.disabled = true; addBtn.textContent = "添加中…"; }
-      let res;
-      try {
-        res = await postJSON("/api/feeds", { url: urlVal(), auto_discover: true });
-      } catch (_) {
-        if (addBtn) { addBtn.disabled = false; addBtn.textContent = orig; }
-        return notify("添加失败", "error");
-      }
+      const doAdd = () => postJSON("/api/feeds", { url: urlVal(), auto_discover: true });
+      const res = addBtn ? await withBusy(addBtn, "添加中…", doAdd) : await doAdd();
       if (res.ok) { location.reload(); return; }
-      if (addBtn) { addBtn.disabled = false; addBtn.textContent = orig; }
       if (res.data.needs_selection) renderCandidates(res.data.candidates);
       else notify(res.data.error || "添加失败", "error");
     });
@@ -531,20 +530,20 @@
       dz.addEventListener("drop", (e) => { const f = e.dataTransfer?.files?.[0]; if (f) { dropped = f; if (fl) fl.textContent = f.name; } });
     }
 
-    $("btn-import-opml-file")?.addEventListener("click", async () => {
+    $("btn-import-opml-file")?.addEventListener("click", async (e) => {
       const f = dropped || fi?.files?.[0];
       if (!f) return notify("请选择文件", "error");
       const xml = (await f.text()).trim();
       if (!xml) return notify("文件为空", "error");
-      const res = await postJSON("/api/feeds/opml/import", { xml });
+      const res = await withBusy(e.currentTarget, "导入中…", () => postJSON("/api/feeds/opml/import", { xml }));
       if (res.ok) location.reload();
       else notify(res.data.error || "导入失败", "error");
     });
 
-    $("btn-import-opml-text")?.addEventListener("click", async () => {
+    $("btn-import-opml-text")?.addEventListener("click", async (e) => {
       const xml = $("opml-xml-input")?.value?.trim();
       if (!xml) return notify("请先粘贴 OPML 内容", "error");
-      const res = await postJSON("/api/feeds/opml/import", { xml });
+      const res = await withBusy(e.currentTarget, "导入中…", () => postJSON("/api/feeds/opml/import", { xml }));
       if (res.ok) location.reload();
       else notify(res.data.error || "导入失败", "error");
     });
@@ -634,28 +633,29 @@
         markInvalid(base ? "llm-general-model" : "llm-general-base-url");
         return notify("请填写通用模型的接口地址与模型名称", "error");
       }
-      const res = await postJSON("/api/settings", {
+      const doSave = () => postJSON("/api/settings", {
         general: { base_url: base, model, ...generalKey },
         translate: { base_url: val("llm-translate-base-url"), model: val("llm-translate-model"), ...readKey("llm-translate-api-key") },
         excludes: val("editorial-excludes").split(/\n/).map((s) => s.trim()).filter(Boolean),
         schedule_time: val("edition-schedule") || "08:00",
         timezone: val("edition-timezone") || "Asia/Shanghai",
       });
+      const res = saveBtn ? await withBusy(saveBtn, "保存中…", doSave) : await doSave();
       if (res.ok) {
         setKey("llm-general-api-key", !!res.data.secret_status?.general);
         setKey("llm-translate-api-key", !!res.data.secret_status?.translate);
         savedSnap = snapshot();
         syncExcludesCount();
-        syncDirty();
         notify("设置已保存", "success");
       } else {
         const msg = res.data.error || "保存失败";
         if (msg.includes("时区")) markInvalid("edition-timezone");
         else if (msg.includes("时间")) markInvalid("edition-schedule");
-        else if (msg.includes("通用模型")) markInvalid("llm-general-model");
         else if (msg.includes("接口地址")) markInvalid("llm-general-base-url");
+        else if (msg.includes("通用模型")) markInvalid("llm-general-model");
         notify(msg, "error");
       }
+      syncDirty();
     });
 
     form.addEventListener("click", async (e) => {
