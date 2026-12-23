@@ -182,6 +182,7 @@ def test_web_routes_edition_feeds_settings_and_exclude(
         assert "· 1 条" not in home.text
         assert "篇新内容" not in home.text
         assert "hb-issue-nav" in home.text
+        assert 'data-placeholder="暂无日报"' in home.text
         assert home.text.index("hb-lead") < home.text.index("hb-edition-toolbar")
         assert "Feed Alpha · Feed Beta" in home.text
         assert "Feed Alpha 等" not in home.text
@@ -491,3 +492,15 @@ def test_web_routes_edition_feeds_settings_and_exclude(
         empty_fr = client.get("/feeds")
         assert empty_fr.status_code == 200
         assert "共 0 个" in empty_fr.text
+
+
+def test_empty_home_select_preserves_placeholder(
+    tmp_path: Path, tmp_config_path: Path
+) -> None:
+    app = create_app(db_path=tmp_path / "empty.db", config_path=tmp_config_path, start_scheduler=False)
+    with TestClient(app) as client:
+        r = client.get("/")
+        assert r.status_code == 200
+        assert 'data-placeholder="暂无日报"' in r.text
+        assert '<span class="text-muted-foreground">暂无日报</span>' in r.text
+        assert 'id="hb-edition-select-trigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="hb-edition-select-listbox" disabled' in r.text

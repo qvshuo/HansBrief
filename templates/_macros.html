@@ -1,12 +1,12 @@
 {% macro bc_select(id, options, selected="", name=None, attrs="", inline=false, placeholder="", disabled=false) %}
-{% set ns = namespace(label=placeholder) %}
+{% set ns = namespace(label=placeholder, has_match=false) %}
 {% for val, label in options %}
-  {% if val == selected %}{% set ns.label = label %}{% endif %}
+  {% if val == selected %}{% set ns.label = label %}{% set ns.has_match = true %}{% endif %}
 {% endfor %}
-{% if not ns.label and options %}{% set ns.label = options[0][1] %}{% endif %}
-<div id="{{ id }}" class="select{% if inline %} hb-select-inline{% endif %}" {{ attrs | safe }}>
+{% if not ns.label and options %}{% set ns.label = options[0][1] %}{% set ns.has_match = true %}{% endif %}
+<div id="{{ id }}" class="select{% if inline %} hb-select-inline{% endif %}"{% if placeholder %} data-placeholder="{{ placeholder }}"{% endif %} {{ attrs | safe }}>
   <button type="button" id="{{ id }}-trigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="{{ id }}-listbox"{% if disabled %} disabled{% endif %}>
-    <span>{{ ns.label }}</span>
+    <span{% if placeholder and not ns.has_match %} class="text-muted-foreground"{% endif %}>{{ ns.label }}</span>
     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
   </button>
   <div id="{{ id }}-popover" data-popover aria-hidden="true">
