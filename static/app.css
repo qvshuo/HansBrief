@@ -39,6 +39,8 @@
 }
 
 .dark {
+  --foreground: oklch(0.96 0 0);
+  --primary: oklch(0.922 0 0);
   --hb-ink: var(--foreground);
   --hb-ink-2: oklch(0.80 0 0);
   --hb-ink-3: var(--muted-foreground);

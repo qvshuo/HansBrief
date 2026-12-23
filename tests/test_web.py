@@ -298,6 +298,10 @@ def test_settings_validation_timezone_and_empty_state(tmp_path: Path, tmp_config
         assert "••••••••••••" in set_r.text
         assert "test-llm-secret-key" not in set_r.text
 
+        css_text = client.get("/static/app.css").text
+        dark_block = css_text.split(".dark {", 1)[1].split("}", 1)[0]
+        assert "--foreground:" in dark_block and "--primary:" in dark_block
+
         save_r = client.post(
             "/api/settings",
             json={
