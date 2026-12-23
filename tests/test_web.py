@@ -141,15 +141,22 @@ def test_edition_home_search_and_status(tmp_path: Path, tmp_config_path: Path) -
     with TestClient(app) as client:
         assert client.get("/healthz").json()["status"] == "ok"
         st = client.get("/api/status").json()
-        assert st["ok"] is True and st["step_total"] == 3 and st["job"] == ""
+        assert st["ok"] is True and st["job"] == "" and "step" in st and "stage" in st
 
-        app.state.scheduler._try_start(job="sync", state="syncing", step="sync", stage="正在刷新订阅")
+        app.state.scheduler._try_start(job="sync", state="syncing", step="sync", stage="刷新订阅")
         home_during_sync = client.get("/")
         assert home_during_sync.status_code == 200
         assert 'data-busy="false"' in home_during_sync.text
         app.state.scheduler._fail(last_error="同步失败", last_result="sync_error")
         home_after_sync_err = client.get("/")
         assert "is-error" not in home_after_sync_err.text
+
+        app.state.scheduler._try_start(job="edition", state="editing", step="select", stage="精选内容")
+        home_during_ed = client.get("/")
+        assert 'class="hb-edition-action"' in home_during_ed.text
+        assert 'class="hb-progress-status"' in home_during_ed.text
+        assert "精选内容" in home_during_ed.text
+        assert "hb-progress-steps" not in home_during_ed.text
 
         app.state.scheduler._fail(last_error="更新失败", last_result="edition_error")
         home_after_ed_err = client.get("/")

@@ -97,8 +97,6 @@
     });
   }
 
-  let elapsedTimer = null;
-  let startedAtMs = 0;
   let editionPoller = null;
 
   function createPoller(fn, intervalMs) {
@@ -109,25 +107,6 @@
       start: () => { if (!timer) timer = setInterval(fn, intervalMs); },
       stop,
     };
-  }
-
-  const fmtElapsed = (ms) => {
-    const s = Math.max(0, Math.floor(ms / 1000));
-    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-  };
-
-  function stopElapsed() {
-    if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
-  }
-
-  function startElapsed(iso) {
-    const el = $("hb-progress-elapsed");
-    if (!el) return;
-    if (iso) { const t = Date.parse(iso); startedAtMs = Number.isNaN(t) ? Date.now() : t; }
-    else if (!startedAtMs) startedAtMs = Date.now();
-    el.hidden = false;
-    el.textContent = fmtElapsed(Date.now() - startedAtMs);
-    if (!elapsedTimer) elapsedTimer = setInterval(() => { el.textContent = fmtElapsed(Date.now() - startedAtMs); }, 1000);
   }
 
   function setRefreshBtn(btn, busy) {
@@ -141,17 +120,13 @@
 
   let editionVisibilityHandler = null;
 
-  function updateStrip(strip, { mode, stageText = "", stepIndex = 0, startedAt = "" }) {
+  function updateStrip(strip, { mode, stageText = "" }) {
     if (!strip) return;
     const stageEl = $("hb-progress-stage");
-    const elapsedEl = $("hb-progress-elapsed");
-    const stepsEl = $("hb-progress-steps");
-    const errActions = $("hb-progress-error-actions");
+    const dismissBtn = $("hb-progress-dismiss");
     if (mode === "hidden") {
       strip.hidden = true;
       strip.classList.remove("is-error", "is-done");
-      stopElapsed();
-      startedAtMs = 0;
       return;
     }
     strip.hidden = false;
@@ -159,21 +134,8 @@
     const isDone = mode === "done";
     strip.classList.toggle("is-error", isErr);
     strip.classList.toggle("is-done", isDone);
-    if (stageEl) stageEl.textContent = stageText || (isErr ? "更新失败" : isDone ? "日报已生成" : "正在更新");
-    if (stepsEl) {
-      stepsEl.hidden = isErr;
-      if (!isErr) stepsEl.querySelectorAll("[data-step-idx]").forEach((n) => {
-        const i = Number(n.dataset.stepIdx || 0);
-        const done = isDone || stepIndex > i;
-        const active = !isDone && stepIndex === i;
-        n.classList.toggle("is-done", done);
-        n.classList.toggle("is-active", active);
-        active ? n.setAttribute("aria-current", "step") : n.removeAttribute("aria-current");
-      });
-    }
-    if (elapsedEl && isErr) elapsedEl.hidden = true;
-    if (errActions) errActions.hidden = !isErr;
-    (isErr || isDone) ? (stopElapsed(), isErr && (startedAtMs = 0)) : startElapsed(startedAt);
+    if (stageEl) stageEl.textContent = stageText || (isErr ? "更新失败" : isDone ? "日报已生成" : "准备更新");
+    if (dismissBtn) dismissBtn.hidden = !isErr;
   }
 
   function pollEdition(btn, strip) {
@@ -192,7 +154,7 @@
       const st = res.data;
       if (st.state !== "idle") {
         setRefreshBtn(btn, true);
-        updateStrip(strip, { mode: "busy", stageText: st.stage || "正在更新", stepIndex: Number(st.step_index || 1), startedAt: st.started_at || "" });
+        updateStrip(strip, { mode: "busy", stageText: st.stage || "准备更新" });
         return;
       }
       stopAll();
@@ -204,7 +166,7 @@
         updateStrip(strip, { mode: "hidden" });
         notify(st.last_result === "empty" ? "暂无新内容" : "暂无可入选的新内容", "info");
       } else if (st.last_result === "ready") {
-        updateStrip(strip, { mode: "done", stageText: "日报已生成", stepIndex: 4 });
+        updateStrip(strip, { mode: "done", stageText: "日报已生成" });
         const target = st.latest_edition_id ? `/editions/${st.latest_edition_id}` : "/";
         setTimeout(() => { window.location.href = target; }, 350);
       } else {
@@ -215,11 +177,7 @@
     };
     editionPoller = createPoller(tick, 1000);
     editionVisibilityHandler = () => {
-      if (!document.hidden) {
-        const el = $("hb-progress-elapsed");
-        if (el && startedAtMs) el.textContent = fmtElapsed(Date.now() - startedAtMs);
-        tick();
-      }
+      if (!document.hidden) tick();
     };
     document.addEventListener("visibilitychange", editionVisibilityHandler);
     editionPoller.start();
@@ -292,17 +250,12 @@
         postJSON("/api/status/dismiss").catch(() => {});
         return;
       }
-      if (e.target.closest("[data-action='retry-edition']")) {
-        document.querySelector("[data-action='generate-edition']")?.click();
-        return;
-      }
 
       const genBtn = e.target.closest("[data-action='generate-edition']");
       if (genBtn) {
         const strip = $("hb-progress-strip");
-        startedAtMs = Date.now();
         setRefreshBtn(genBtn, true);
-        updateStrip(strip, { mode: "busy", stageText: "正在刷新订阅", stepIndex: 1, startedAt: new Date(startedAtMs).toISOString() });
+        updateStrip(strip, { mode: "busy", stageText: "刷新订阅" });
         const res = await postJSON("/api/editions/generate", { sync_first: true });
         if (res.ok || res.status === 409) pollEdition(genBtn, strip);
         else { setRefreshBtn(genBtn, false); updateStrip(strip, { mode: "error", stageText: res.data.error || "更新失败" }); }
@@ -674,7 +627,7 @@
     initActions();
     const btn = document.querySelector("[data-action='generate-edition']");
     const strip = $("hb-progress-strip");
-    if (btn?.dataset.busy === "true") { startElapsed(strip?.dataset.startedAt || ""); pollEdition(btn, strip); }
+    if (btn?.dataset.busy === "true") pollEdition(btn, strip);
     document.querySelectorAll("[data-action='translate-full'][data-translating='true']").forEach((b) => {
       if (b.dataset.entryId) watchTranslation(b.dataset.entryId);
     });

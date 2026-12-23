@@ -411,13 +411,13 @@ def generate_edition(
     cache_hint = f"pool:{','.join(str(i) for i in sorted(pool_ids))}:mem:{memory[0]['edition_id'] if memory else 0}"
 
     if on_progress:
-        on_progress("select", f"正在精选内容 · {len(pool_rows)} 篇")
+        on_progress("select", f"精选内容 · {len(pool_rows)} 篇")
     select_prompt = prompts.get("editorial_select")
     plan = _complete_adaptive(
         llm,
         task_name="editorial_select",
         step="select",
-        stage_label="正在精选内容",
+        stage_label="精选内容",
         system_prompt=select_prompt.content,
         prompt_version=select_prompt.version,
         schema_cls=EditorialPlanOutput,
@@ -475,7 +475,7 @@ def generate_edition(
 
     if fulltext_targets:
         if on_progress:
-            on_progress("write", f"正在补充全文 · {len(fulltext_targets)} 篇")
+            on_progress("write", f"补充全文 · {len(fulltext_targets)} 篇")
         ft_workers = max(1, min(4, len(fulltext_targets)))
         with ThreadPoolExecutor(max_workers=ft_workers) as pool:
             futs = [
@@ -507,7 +507,7 @@ def generate_edition(
             pool_by_id[int(r["id"])] = dict(r)
 
     if on_progress:
-        on_progress("write", "正在撰写日报")
+        on_progress("write", "撰写日报")
     referenced_mem_ids = sorted(
         {st.prior_edition_id for st in valid_stories if st.prior_edition_id is not None}
     )
@@ -546,7 +546,7 @@ def generate_edition(
         llm,
         task_name="editorial_write",
         step="write",
-        stage_label="正在撰写日报",
+        stage_label="撰写日报",
         system_prompt=write_prompt.content,
         prompt_version=write_prompt.version,
         schema_cls=EditionOutput,

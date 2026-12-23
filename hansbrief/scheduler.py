@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 from hansbrief.actions import translate_entry_full
 from hansbrief.config import CACHE_TTL_DAYS, AppConfig, get_zoneinfo, load_config
-from hansbrief.db import Database, utc_now_iso
+from hansbrief.db import Database
 from hansbrief.edition import ProgressStep, count_unbriefed_entries, generate_edition
 from hansbrief.llm import LLMClient, LLMError
 from hansbrief.prompts import PromptLoader
@@ -22,22 +22,13 @@ logger = logging.getLogger(__name__)
 
 JobKind = Literal["sync", "edition"]
 
-_STEP_INDEX: dict[str, int] = {
-    "sync": 1,
-    "select": 2,
-    "write": 3,
-}
-
 
 @dataclass(frozen=True)
 class JobStatus:
     state: str = "idle"
     job: Literal["", "sync", "edition"] = ""
     step: str = ""
-    step_index: int = 0
-    step_total: int = 3
     stage: str = ""
-    started_at: str = ""
     last_error: str = ""
     last_result: str = ""
 
@@ -75,9 +66,7 @@ class EditorialScheduler:
                 state=state,
                 job=job,
                 step=step,
-                step_index=_STEP_INDEX.get(step, 0),
                 stage=stage,
-                started_at=utc_now_iso(),
             )
             return True
 
@@ -87,9 +76,7 @@ class EditorialScheduler:
                 state=state,
                 job=job,
                 step=step,
-                step_index=_STEP_INDEX.get(step, 0),
                 stage=stage,
-                started_at=self._status.started_at or utc_now_iso(),
             )
 
     def _finish(self, *, last_result: str = "") -> None:
@@ -123,9 +110,6 @@ class EditorialScheduler:
             "job": st.job,
             "stage": st.stage,
             "step": st.step,
-            "step_index": st.step_index,
-            "step_total": st.step_total,
-            "started_at": st.started_at,
             "unbriefed_count": int(row["unbriefed_count"]) if row else 0,
             "last_error": st.last_error,
             "last_result": st.last_result,
@@ -270,7 +254,7 @@ class EditorialScheduler:
             return self._status.state != "idle"
 
     def trigger_sync(self, *, force: bool = False) -> bool:
-        if not self._try_start(job="sync", state="syncing", step="sync", stage="正在刷新订阅"):
+        if not self._try_start(job="sync", state="syncing", step="sync", stage="刷新订阅"):
             return False
         job = asyncio.create_task(asyncio.to_thread(self._run_sync_sync, force))
         self._active_jobs.add(job)
@@ -282,7 +266,7 @@ class EditorialScheduler:
             job="edition",
             state="syncing" if sync_first else "editing",
             step="sync" if sync_first else "select",
-            stage="正在刷新订阅" if sync_first else "正在准备更新",
+            stage="刷新订阅" if sync_first else "准备更新",
         ):
             return False
         self._edition_retry_after = 0.0
@@ -311,7 +295,7 @@ class EditorialScheduler:
     def _run_edition_sync(self, sync_first: bool) -> dict[str, Any]:
         config = self._get_config()
         if sync_first:
-            self._advance(job="edition", state="syncing", step="sync", stage="正在刷新订阅")
+            self._advance(job="edition", state="syncing", step="sync", stage="刷新订阅")
             try:
                 sync_feeds(
                     self.db,
@@ -323,7 +307,7 @@ class EditorialScheduler:
             except Exception as exc:
                 logger.warning("Pre-edition sync failed, continuing with pool: %s", exc)
 
-        self._advance(job="edition", state="editing", step="select", stage="正在准备更新")
+        self._advance(job="edition", state="editing", step="select", stage="准备更新")
         llm = LLMClient(self.db, config, stop_event=self._thread_stop_event)
         try:
             res = generate_edition(
@@ -379,7 +363,7 @@ class EditorialScheduler:
                             (now_iso,),
                         ).fetchone()
                     if due_feed and self._try_start(
-                        job="sync", state="syncing", step="sync", stage="正在刷新订阅"
+                        job="sync", state="syncing", step="sync", stage="刷新订阅"
                     ):
                         await asyncio.to_thread(self._run_sync_sync, False)
 
@@ -390,7 +374,7 @@ class EditorialScheduler:
                         and self._is_schedule_due(config, now_utc)
                         and count_unbriefed_entries(self.db) > 0
                         and self._try_start(
-                            job="edition", state="editing", step="select", stage="正在准备更新"
+                            job="edition", state="editing", step="select", stage="准备更新"
                         )
                     ):
                         res = await asyncio.to_thread(self._run_edition_sync, False)
