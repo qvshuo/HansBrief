@@ -120,25 +120,16 @@
 
   let editionVisibilityHandler = null;
 
-  function updateStrip(strip, { mode, stageText = "" }) {
-    if (!strip) return;
-    const stageEl = $("hb-progress-stage");
-    const dismissBtn = $("hb-progress-dismiss");
-    if (mode === "hidden") {
-      strip.hidden = true;
-      strip.classList.remove("is-error", "is-done");
-      return;
+  function setEditionBusy(head, btn, stageEl, busy, stageText = "") {
+    if (head) head.dataset.busy = busy ? "true" : "false";
+    setRefreshBtn(btn, busy);
+    if (stageEl) {
+      stageEl.hidden = !busy;
+      if (busy) stageEl.textContent = stageText || "刷新订阅…";
     }
-    strip.hidden = false;
-    const isErr = mode === "error";
-    const isDone = mode === "done";
-    strip.classList.toggle("is-error", isErr);
-    strip.classList.toggle("is-done", isDone);
-    if (stageEl) stageEl.textContent = stageText || (isErr ? "更新失败" : isDone ? "日报已生成" : "准备更新");
-    if (dismissBtn) dismissBtn.hidden = !isErr;
   }
 
-  function pollEdition(btn, strip) {
+  function pollEdition(head, btn, stageEl) {
     if (editionPoller?.running()) return;
     const stopAll = () => {
       editionPoller?.stop();
@@ -153,25 +144,22 @@
       if (!res.ok) return;
       const st = res.data;
       if (st.state !== "idle") {
-        setRefreshBtn(btn, true);
-        updateStrip(strip, { mode: "busy", stageText: st.stage || "准备更新" });
+        setEditionBusy(head, btn, stageEl, true, st.stage || "刷新订阅…");
         return;
       }
       stopAll();
       if (st.last_error && st.last_result === "edition_error") {
-        setRefreshBtn(btn, false);
-        updateStrip(strip, { mode: "error", stageText: st.last_error });
+        setEditionBusy(head, btn, stageEl, false);
+        notify(st.last_error, "error");
+        postJSON("/api/status/dismiss").catch(() => {});
       } else if (st.last_result === "empty" || st.last_result === "no_signal") {
-        setRefreshBtn(btn, false);
-        updateStrip(strip, { mode: "hidden" });
+        setEditionBusy(head, btn, stageEl, false);
         notify(st.last_result === "empty" ? "暂无新内容" : "暂无可入选的新内容", "info");
       } else if (st.last_result === "ready") {
-        updateStrip(strip, { mode: "done", stageText: "日报已生成" });
         const target = st.latest_edition_id ? `/editions/${st.latest_edition_id}` : "/";
-        setTimeout(() => { window.location.href = target; }, 350);
+        window.location.href = target;
       } else {
-        setRefreshBtn(btn, false);
-        updateStrip(strip, { mode: "hidden" });
+        setEditionBusy(head, btn, stageEl, false);
         if (st.last_result === "sync_error") notify(st.last_error || "刷新失败", "error");
       }
     };
@@ -245,20 +233,14 @@
         return;
       }
 
-      if (e.target.closest("[data-action='dismiss-status']")) {
-        updateStrip($("hb-progress-strip"), { mode: "hidden" });
-        postJSON("/api/status/dismiss").catch(() => {});
-        return;
-      }
-
       const genBtn = e.target.closest("[data-action='generate-edition']");
       if (genBtn) {
-        const strip = $("hb-progress-strip");
-        setRefreshBtn(genBtn, true);
-        updateStrip(strip, { mode: "busy", stageText: "刷新订阅" });
+        const head = $("hb-edition-head");
+        const stageEl = $("hb-progress-stage");
+        setEditionBusy(head, genBtn, stageEl, true, "刷新订阅…");
         const res = await postJSON("/api/editions/generate", { sync_first: true });
-        if (res.ok || res.status === 409) pollEdition(genBtn, strip);
-        else { setRefreshBtn(genBtn, false); updateStrip(strip, { mode: "error", stageText: res.data.error || "更新失败" }); }
+        if (res.ok || res.status === 409) pollEdition(head, genBtn, stageEl);
+        else { setEditionBusy(head, genBtn, stageEl, false); notify(res.data.error || "更新失败", "error"); }
         return;
       }
 
@@ -625,9 +607,15 @@
   document.addEventListener("DOMContentLoaded", () => {
     initDialogs();
     initActions();
+    const head = $("hb-edition-head");
     const btn = document.querySelector("[data-action='generate-edition']");
-    const strip = $("hb-progress-strip");
-    if (btn?.dataset.busy === "true") pollEdition(btn, strip);
+    const stageEl = $("hb-progress-stage");
+    if (head?.dataset.lastError) {
+      notify(head.dataset.lastError, "error");
+      head.dataset.lastError = "";
+      postJSON("/api/status/dismiss").catch(() => {});
+    }
+    if (btn?.dataset.busy === "true") pollEdition(head, btn, stageEl);
     document.querySelectorAll("[data-action='translate-full'][data-translating='true']").forEach((b) => {
       if (b.dataset.entryId) watchTranslation(b.dataset.entryId);
     });
@@ -638,11 +626,9 @@
 
   window.addEventListener("pageshow", (e) => {
     if (!e.persisted) return;
+    const h = $("hb-edition-head");
     const b = document.querySelector("[data-action='generate-edition']");
-    const s = $("hb-progress-strip");
-    if (b && b.disabled && !editionPoller?.running()) {
-      setRefreshBtn(b, false);
-      if (s && !s.classList.contains("is-error")) updateStrip(s, { mode: "hidden" });
-    }
+    const s = $("hb-progress-stage");
+    if (b && b.disabled && !editionPoller?.running()) setEditionBusy(h, b, s, false);
   });
 })();

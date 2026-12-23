@@ -1,8 +1,15 @@
 {% extends "base.html" %}
-{% from "_macros.html" import bc_select, feed_source_links %}
+{% from "_macros.html" import feed_source_links %}
 {% block content %}
+{% set edition_busy = status.job == 'edition' and status.state != 'idle' %}
+{% set edition_error = status.state == 'idle' and status.last_error and status.last_result == 'edition_error' %}
 <article class="hb-stack-6">
-  <div class="hb-edition-head hb-stack-4">
+  <div
+    id="hb-edition-head"
+    class="hb-edition-head hb-stack-4"
+    data-busy="{{ 'true' if edition_busy else 'false' }}"
+    data-last-error="{{ (status.last_error if edition_error else '') | e }}"
+  >
     <header class="hb-page-header-main">
       <h1 class="hb-h1">
         {% if edition and edition.title %}
@@ -37,15 +44,24 @@
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
         </span>
         {% endif %}
-        {{ bc_select(
-          'hb-edition-select',
-          edition_options,
-          selected=(edition.id | string) if edition else '',
-          inline=true,
-          placeholder='暂无日报',
-          disabled=(edition_options | length == 0),
-          attrs='data-action="switch-edition"'
-        ) }}
+        <div id="hb-edition-select" class="select hb-select-inline" data-placeholder="暂无日报" data-action="switch-edition">
+          <button type="button" id="hb-edition-select-trigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="hb-edition-select-listbox"{% if not edition_options %} disabled{% endif %}>
+            {% if edition %}
+            <span><span class="hb-issue-no">第 {{ edition.edition_no }} 期 · </span>{{ current_edition_date }}</span>
+            {% else %}
+            <span class="text-muted-foreground">暂无日报</span>
+            {% endif %}
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div id="hb-edition-select-popover" data-popover aria-hidden="true">
+            <div role="listbox" id="hb-edition-select-listbox" aria-orientation="vertical" aria-labelledby="hb-edition-select-trigger">
+              {% for opt_id, opt_no, opt_date in edition_options %}
+              <div role="option" data-value="{{ opt_id }}"{% if edition and opt_id == (edition.id | string) %} aria-selected="true"{% endif %}><span class="hb-issue-no">第 {{ opt_no }} 期 · </span>{{ opt_date }}</div>
+              {% endfor %}
+            </div>
+          </div>
+          <input type="hidden" name="hb-edition-select" value="{{ (edition.id | string) if edition else '' }}" />
+        </div>
         {% if next_edition_id %}
         <a href="/editions/{{ next_edition_id }}" class="btn hb-issue-step" data-variant="outline" aria-label="下一期">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
@@ -57,9 +73,8 @@
         {% endif %}
       </div>
 
-      {% set edition_busy = status.job == 'edition' and status.state != 'idle' %}
-      {% set edition_error = status.state == 'idle' and status.last_error and status.last_result == 'edition_error' %}
       <div class="hb-edition-action">
+        <span id="hb-progress-stage" class="hb-progress-label" role="status" aria-live="polite" {% if not edition_busy %}hidden{% endif %}>{% if edition_busy %}{{ status.stage or '刷新订阅…' }}{% endif %}</span>
         <button
           type="button"
           class="btn hb-btn-refresh"
@@ -75,24 +90,9 @@
           </svg>
           <span class="hb-btn-label">{% if edition_busy %}更新中{% elif edition %}更新日报{% else %}生成日报{% endif %}</span>
         </button>
-
-        <div
-          id="hb-progress-strip"
-          class="hb-progress-status{% if edition_error %} is-error{% endif %}"
-          role="status"
-          aria-live="polite"
-          {% if not edition_busy and not edition_error %}hidden{% endif %}
-        >
-          <div class="hb-progress-row">
-            <span id="hb-progress-stage">{% if edition_busy %}{{ status.stage or '准备更新' }}{% elif edition_error %}{{ status.last_error }}{% endif %}</span>
-            <button type="button" id="hb-progress-dismiss" class="hb-progress-dismiss" data-action="dismiss-status" aria-label="关闭" {% if not edition_error %}hidden{% endif %}>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
-            </button>
-          </div>
-          <span class="hb-progress-bar" aria-hidden="true"></span>
-        </div>
       </div>
     </div>
+    <span class="hb-edition-progress" aria-hidden="true"></span>
   </div>
 
   {% if not edition and (not has_feeds or not llm_ready) %}

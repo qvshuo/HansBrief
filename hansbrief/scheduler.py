@@ -254,7 +254,7 @@ class EditorialScheduler:
             return self._status.state != "idle"
 
     def trigger_sync(self, *, force: bool = False) -> bool:
-        if not self._try_start(job="sync", state="syncing", step="sync", stage="刷新订阅"):
+        if not self._try_start(job="sync", state="syncing", step="sync", stage="刷新订阅…"):
             return False
         job = asyncio.create_task(asyncio.to_thread(self._run_sync_sync, force))
         self._active_jobs.add(job)
@@ -266,7 +266,7 @@ class EditorialScheduler:
             job="edition",
             state="syncing" if sync_first else "editing",
             step="sync" if sync_first else "select",
-            stage="刷新订阅" if sync_first else "准备更新",
+            stage="刷新订阅…" if sync_first else "精选内容…",
         ):
             return False
         self._edition_retry_after = 0.0
@@ -295,7 +295,7 @@ class EditorialScheduler:
     def _run_edition_sync(self, sync_first: bool) -> dict[str, Any]:
         config = self._get_config()
         if sync_first:
-            self._advance(job="edition", state="syncing", step="sync", stage="刷新订阅")
+            self._advance(job="edition", state="syncing", step="sync", stage="刷新订阅…")
             try:
                 sync_feeds(
                     self.db,
@@ -307,7 +307,7 @@ class EditorialScheduler:
             except Exception as exc:
                 logger.warning("Pre-edition sync failed, continuing with pool: %s", exc)
 
-        self._advance(job="edition", state="editing", step="select", stage="准备更新")
+        self._advance(job="edition", state="editing", step="select", stage="精选内容…")
         llm = LLMClient(self.db, config, stop_event=self._thread_stop_event)
         try:
             res = generate_edition(
@@ -363,7 +363,7 @@ class EditorialScheduler:
                             (now_iso,),
                         ).fetchone()
                     if due_feed and self._try_start(
-                        job="sync", state="syncing", step="sync", stage="刷新订阅"
+                        job="sync", state="syncing", step="sync", stage="刷新订阅…"
                     ):
                         await asyncio.to_thread(self._run_sync_sync, False)
 
@@ -374,7 +374,7 @@ class EditorialScheduler:
                         and self._is_schedule_due(config, now_utc)
                         and count_unbriefed_entries(self.db) > 0
                         and self._try_start(
-                            job="edition", state="editing", step="select", stage="准备更新"
+                            job="edition", state="editing", step="select", stage="精选内容…"
                         )
                     ):
                         res = await asyncio.to_thread(self._run_edition_sync, False)

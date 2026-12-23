@@ -227,12 +227,18 @@ def _render_edition_page(request: Request, edition_id: int | None) -> HTMLRespon
     edition_options = [
         (
             str(r["id"]),
-            f"第 {r['edition_no']} 期 · {format_local_date(r['created_at'], tz, with_weekday=False)}",
+            int(r["edition_no"]),
+            format_local_date(r["created_at"], tz, with_weekday=False),
         )
         for r in all_rows
     ]
     option_ids = [int(r["id"]) for r in all_rows]
     current_id = edition_data["id"] if edition_data else None
+    current_edition_date = (
+        format_local_date(edition_data["created_at"], tz, with_weekday=False)
+        if edition_data
+        else ""
+    )
     if current_id is not None and current_id in option_ids:
         idx = option_ids.index(current_id)
         prev_edition_id = option_ids[idx + 1] if idx < len(option_ids) - 1 else None
@@ -242,7 +248,8 @@ def _render_edition_page(request: Request, edition_id: int | None) -> HTMLRespon
         edition_options.append(
             (
                 str(current_id),
-                f"第 {current_no} 期 · {format_local_date(edition_data['created_at'], tz, with_weekday=False)}",
+                current_no,
+                current_edition_date,
             )
         )
         with db.read() as conn:
@@ -274,6 +281,7 @@ def _render_edition_page(request: Request, edition_id: int | None) -> HTMLRespon
             "page_title": page_title,
             "edition": edition_data,
             "edition_options": edition_options,
+            "current_edition_date": current_edition_date,
             "prev_edition_id": prev_edition_id,
             "next_edition_id": next_edition_id,
             "status": status,

@@ -587,7 +587,7 @@ def test_scheduler_job_kind_backoff_and_translator_no_starvation(
     from hansbrief.scheduler import EditorialScheduler
 
     sched = EditorialScheduler(tmp_db, tmp_config_path)
-    assert sched._try_start(job="sync", state="syncing", step="sync", stage="刷新订阅")
+    assert sched._try_start(job="sync", state="syncing", step="sync", stage="刷新订阅…")
     assert sched.get_status(app_config)["job"] == "sync"
     sched._finish(last_result="synced")
     assert sched.get_status(app_config)["last_result"] == "synced"

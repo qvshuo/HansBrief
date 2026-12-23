@@ -143,26 +143,26 @@ def test_edition_home_search_and_status(tmp_path: Path, tmp_config_path: Path) -
         st = client.get("/api/status").json()
         assert st["ok"] is True and st["job"] == "" and "step" in st and "stage" in st
 
-        app.state.scheduler._try_start(job="sync", state="syncing", step="sync", stage="刷新订阅")
+        app.state.scheduler._try_start(job="sync", state="syncing", step="sync", stage="刷新订阅…")
         home_during_sync = client.get("/")
         assert home_during_sync.status_code == 200
         assert 'data-busy="false"' in home_during_sync.text
         app.state.scheduler._fail(last_error="同步失败", last_result="sync_error")
         home_after_sync_err = client.get("/")
-        assert "is-error" not in home_after_sync_err.text
+        assert 'data-last-error=""' in home_after_sync_err.text
 
-        app.state.scheduler._try_start(job="edition", state="editing", step="select", stage="精选内容")
+        app.state.scheduler._try_start(job="edition", state="editing", step="select", stage="精选内容…")
         home_during_ed = client.get("/")
-        assert 'class="hb-edition-action"' in home_during_ed.text
-        assert 'class="hb-progress-status"' in home_during_ed.text
-        assert 'class="hb-progress-bar"' in home_during_ed.text
-        assert "hb-progress-dot" not in home_during_ed.text
-        assert "精选内容" in home_during_ed.text
-        assert "hb-progress-steps" not in home_during_ed.text
+        assert 'id="hb-edition-head"' in home_during_ed.text
+        assert 'data-busy="true"' in home_during_ed.text
+        assert 'class="hb-edition-progress"' in home_during_ed.text
+        assert 'class="hb-progress-label"' in home_during_ed.text
+        assert "精选内容…" in home_during_ed.text
+        assert "hb-progress-strip" not in home_during_ed.text
 
         app.state.scheduler._fail(last_error="更新失败", last_result="edition_error")
         home_after_ed_err = client.get("/")
-        assert "is-error" in home_after_ed_err.text
+        assert 'data-last-error="更新失败"' in home_after_ed_err.text
         assert client.post("/api/status/dismiss").status_code == 200
         assert client.get("/api/status").json()["last_error"] == ""
 
@@ -171,7 +171,7 @@ def test_edition_home_search_and_status(tmp_path: Path, tmp_config_path: Path) -
         nav = home.text.split('<nav aria-label="主导航"', 1)[1].split("</nav>", 1)[0]
         assert ">日报<" in nav and ">文章<" in nav and ">订阅<" in nav and ">设置<" in nav
         assert "2026年12月22日 周二" in home.text
-        assert "第 1 期 · 2026年12月22日" in home.text
+        assert '<span class="hb-issue-no">第 1 期 · </span>2026年12月22日' in home.text
         assert "Feed Alpha · Feed Beta" in home.text
         assert '<details class="hb-timeline-more">' in home.text
         assert "展开其余 1 篇" in home.text
@@ -370,5 +370,5 @@ def test_older_than_120_edition_stays_in_selector(tmp_path: Path, tmp_config_pat
     with TestClient(app) as client:
         r = client.get("/editions/1")
         assert r.status_code == 200
-        assert "第 1 期 · 2026年12月22日" in r.text
+        assert '<span class="hb-issue-no">第 1 期 · </span>2026年12月22日' in r.text
         assert 'href="/editions/2"' in r.text
