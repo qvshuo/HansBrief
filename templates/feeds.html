@@ -4,14 +4,12 @@
   <header class="hb-page-header">
     <div class="hb-page-header-main">
       <h1 class="hb-h1">订阅</h1>
-      {% if total_feeds %}
       <div class="hb-meta">
         <span>共 {{ total_feeds }} 个</span>
         {% if disabled_count %}<span class="hb-dot">已暂停 {{ disabled_count }}</span>{% endif %}
         {% if error_count %}<span class="hb-dot hb-danger">{{ error_count }} 个异常</span>{% endif %}
-        {% if sync_state.last_sync_at %}<span class="hb-dot">上次刷新 {{ sync_state.last_sync_at | local_dt }}</span>{% endif %}
+        {% if total_feeds and sync_state.last_sync_at %}<span class="hb-dot">上次刷新 {{ sync_state.last_sync_at | local_dt }}</span>{% endif %}
       </div>
-      {% endif %}
     </div>
     <div class="hb-row">
       <button type="button" class="btn hb-btn-refresh" data-variant="outline" id="btn-sync-all-feeds" data-busy="{{ 'true' if syncing else 'false' }}" {% if syncing %}disabled{% endif %}>

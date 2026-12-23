@@ -403,7 +403,7 @@ def test_web_routes_edition_feeds_settings_and_exclude(
         css_text = client.get("/static/app.css").text
         assert "--hb-accent" in css_text
         assert "--hb-measure" in css_text
-        for forbidden_css in ("color-mix", "1.03125rem", "font-weight: 650", ".hb-panel {", ".hb-form-actions", ".hb-nowrap", ".hb-tab-label", ".hb-row-actions { opacity"):
+        for forbidden_css in ("color-mix", "1.03125rem", "font-weight: 650", ".hb-panel {", ".hb-form-actions", ".hb-nowrap", ".hb-tab-label", ".hb-row-actions { opacity", "grid-template-columns: 16rem"):
             assert forbidden_css not in css_text, forbidden_css
         assert "••••••••••••" in set_r.text
         assert "test-llm-secret-key" not in set_r.text
@@ -488,3 +488,6 @@ def test_web_routes_edition_feeds_settings_and_exclude(
         # Deleting a feed purges its entry FTS5 rows
         assert client.delete("/api/feeds/1").status_code == 200
         assert app.state.db.search("CVE-2026-9999", doc_type="entry") == []
+        empty_fr = client.get("/feeds")
+        assert empty_fr.status_code == 200
+        assert "共 0 个" in empty_fr.text

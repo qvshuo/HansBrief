@@ -122,10 +122,6 @@ body { -webkit-font-smoothing: antialiased; }
 .hb-settings-section + .hb-settings-section { padding-top: var(--hb-space-8); border-top: 1px solid var(--hb-border-subtle); }
 .hb-settings-head { display: flex; align-items: center; justify-content: space-between; gap: var(--hb-space-3); }
 .hb-settings-head h2 { margin: 0; font-size: var(--hb-text-md); font-weight: 600; line-height: 1.4; }
-@media (min-width: 768px) {
-  .hb-settings-section { display: grid; grid-template-columns: 16rem minmax(0, 1fr); gap: var(--hb-space-4) var(--hb-space-8); align-items: start; }
-  .hb-settings-section > .hb-settings-head { flex-direction: column; align-items: flex-start; gap: var(--hb-space-2); }
-}
 .hb-sticky-actions {
   position: fixed;
   left: 0;
