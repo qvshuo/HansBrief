@@ -15,7 +15,7 @@ COPY prompts ./prompts
 COPY templates ./templates
 COPY static ./static
 COPY assets ./assets
-COPY config.example.json README.md ./
+COPY README.md ./
 RUN uv sync --frozen --no-dev --no-editable
 
 RUN mkdir -p /app/data

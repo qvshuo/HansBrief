@@ -15,12 +15,6 @@ git clone https://github.com/qvshuo/HansBrief.git --depth=1
 cd HansBrief
 ```
 
-复制 Compose 示例文件：
-
-```shell
-cp docker-compose.example.yml docker-compose.yml
-```
-
 启动服务：
 
 ```shell
