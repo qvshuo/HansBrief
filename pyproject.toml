@@ -1,7 +1,7 @@
 [project]
 name = "hansbrief"
 version = "2.0.0"
-description = "Personal AI information hub that fetches RSS/Atom/JSON feeds, scrapes full text, and synthesizes a daily Chinese digest."
+description = "Personal AI daily briefing that distills your RSS/Atom/JSON feeds into a curated Simplified Chinese edition."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

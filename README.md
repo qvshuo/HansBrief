@@ -4,7 +4,7 @@
 
 # HansBrief
 
-个人 RSS 订阅与 AI 简体中文日报。
+基于 RSS 订阅生成 AI 日报。
 
 ### 快速开始
 
@@ -27,7 +27,7 @@ cp docker-compose.example.yml docker-compose.yml
 docker compose up -d --build
 ```
 
-打开 `http://localhost:8000`，在「订阅」添加订阅源或导入 OPML，在「设置」填写模型信息后即可使用。
+打开 `http://127.0.0.1:5835`，在「订阅」添加订阅源或导入 OPML，在「设置」填写模型信息，即可生成你的第一期 AI 日报。
 
 查看日志：
 

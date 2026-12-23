@@ -38,8 +38,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command")
 
     serve_cmd = sub.add_parser("serve", help="Run Web UI and editorial scheduler")
-    serve_cmd.add_argument("--host", default="0.0.0.0")
-    serve_cmd.add_argument("--port", type=int, default=8000)
+    serve_cmd.add_argument("--host", default="127.0.0.1")
+    serve_cmd.add_argument("--port", type=int, default=5835)
 
     sync_cmd = sub.add_parser("sync", help="Fetch due RSS/Atom/JSON feeds")
     sync_cmd.add_argument("--feed-id", type=int, default=None, help="Sync a single feed by ID")
@@ -77,8 +77,8 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "serve":
             db.close()
             app = create_app(db_path=db_path, config_path=config_path)
-            host = getattr(args, "host", "0.0.0.0")
-            port = getattr(args, "port", 8000)
+            host = getattr(args, "host", "127.0.0.1")
+            port = getattr(args, "port", 5835)
             uvicorn.run(app, host=host, port=port, log_level="info")
             return 0
 
