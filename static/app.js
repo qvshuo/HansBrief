@@ -531,19 +531,21 @@
     }
 
     $("btn-import-opml-file")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
       const f = dropped || fi?.files?.[0];
       if (!f) return notify("请选择文件", "error");
       const xml = (await f.text()).trim();
       if (!xml) return notify("文件为空", "error");
-      const res = await withBusy(e.currentTarget, "导入中…", () => postJSON("/api/feeds/opml/import", { xml }));
+      const res = await withBusy(btn, "导入中…", () => postJSON("/api/feeds/opml/import", { xml }));
       if (res.ok) location.reload();
       else notify(res.data.error || "导入失败", "error");
     });
 
     $("btn-import-opml-text")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
       const xml = $("opml-xml-input")?.value?.trim();
       if (!xml) return notify("请先粘贴 OPML 内容", "error");
-      const res = await withBusy(e.currentTarget, "导入中…", () => postJSON("/api/feeds/opml/import", { xml }));
+      const res = await withBusy(btn, "导入中…", () => postJSON("/api/feeds/opml/import", { xml }));
       if (res.ok) location.reload();
       else notify(res.data.error || "导入失败", "error");
     });

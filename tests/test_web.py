@@ -267,7 +267,13 @@ def test_feeds_crud_opml_and_table_layout(tmp_path: Path, tmp_config_path: Path)
         assert pr.status_code == 200 and pr.json()["feed"]["fetch_fulltext"] == 1
         assert client.patch(f"/api/feeds/{fid}", json={"feed_url": "https://sec.example/rss.xml"}).status_code == 400
         assert client.delete(f"/api/feeds/{fid}").status_code == 200
-        assert "xmlns:hansbrief=" in client.get("/api/feeds/opml").text
+        opml_xml = client.get("/api/feeds/opml").text
+        assert "xmlns:hansbrief=" in opml_xml
+        imp_r = client.post(
+            "/api/feeds/opml/import",
+            json={"xml": '<opml version="2.0"><body><outline text="Imp" xmlUrl="https://imp.example/rss.xml"/></body></opml>'},
+        )
+        assert imp_r.status_code == 200 and imp_r.json()["added"] == 1
 
         assert client.delete("/api/feeds/1").status_code == 200
         assert app.state.db.search("CVE-2026-9999", doc_type="entry") == []

@@ -16,7 +16,6 @@
   --hb-text-lg: 1.125rem;
   --hb-text-xl: 1.25rem;
   --hb-text-2xl: clamp(1.5rem, 2.5vw, 1.75rem);
-  --hb-text-3xl: clamp(1.75rem, 3vw, 2.125rem);
 
   --hb-max-w: 70rem;
   --hb-measure: 48rem;
@@ -103,7 +102,6 @@ body { -webkit-font-smoothing: antialiased; }
 .hb-page-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--hb-space-3) var(--hb-space-4); min-height: var(--hb-header-h); }
 .hb-page-header-main { display: flex; flex-direction: column; gap: var(--hb-space-2); min-width: 0; flex: 1 1 auto; }
 .hb-h1 { margin: 0; font-size: var(--hb-text-2xl); font-weight: 700; letter-spacing: -0.025em; line-height: 1.28; text-wrap: pretty; }
-.hb-edition-head .hb-h1 { font-size: var(--hb-text-3xl); line-height: 1.24; letter-spacing: -0.03em; }
 .hb-section-title { margin: 0; font-size: var(--hb-text-base); font-weight: 600; letter-spacing: 0.04em; line-height: 1.4; color: var(--hb-ink-2); padding-bottom: var(--hb-space-2); border-bottom: 1px solid var(--hb-border-subtle); }
 
 .hb-stack-1, .hb-stack-2, .hb-stack-3, .hb-stack-4, .hb-stack-6, .hb-stack-8 { display: flex; flex-direction: column; }
