@@ -24,7 +24,7 @@ from hansbrief.text_utils import format_local_date, format_local_dt, prepare_ana
 
 logger = logging.getLogger(__name__)
 
-ProgressStep = Literal["sync", "select", "fulltext", "write"]
+ProgressStep = Literal["sync", "select", "write"]
 ProgressCallback = Callable[[ProgressStep, str], None]
 
 
@@ -395,7 +395,7 @@ def generate_edition(
     cache_hint = f"pool:{','.join(str(i) for i in sorted(pool_ids))}:mem:{memory[0]['edition_id'] if memory else 0}"
 
     if on_progress:
-        on_progress("select", f"正在精选内容（{len(pool_rows)} 篇）")
+        on_progress("select", f"正在精选内容 · {len(pool_rows)} 篇")
     select_prompt = prompts.get("editorial_select")
     plan = _complete_adaptive(
         llm,
@@ -459,7 +459,7 @@ def generate_edition(
 
     if fulltext_targets:
         if on_progress:
-            on_progress("fulltext", f"正在获取全文（{len(fulltext_targets)} 篇）")
+            on_progress("write", f"正在补充全文 · {len(fulltext_targets)} 篇")
         ft_workers = max(1, min(4, len(fulltext_targets)))
         with ThreadPoolExecutor(max_workers=ft_workers) as pool:
             futs = [

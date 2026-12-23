@@ -135,6 +135,8 @@
     lbl ? (lbl.textContent = text) : (btn.textContent = text);
   }
 
+  let editionVisibilityHandler = null;
+
   function updateStrip(strip, { mode, stageText = "", stepIndex = 0, startedAt = "" }) {
     if (!strip) return;
     const stageEl = $("hb-progress-stage");
@@ -143,31 +145,43 @@
     const errActions = $("hb-progress-error-actions");
     if (mode === "hidden") {
       strip.hidden = true;
-      strip.classList.remove("is-error");
+      strip.classList.remove("is-error", "is-done");
       stopElapsed();
       startedAtMs = 0;
       return;
     }
     strip.hidden = false;
     const isErr = mode === "error";
+    const isDone = mode === "done";
     strip.classList.toggle("is-error", isErr);
-    if (stageEl) stageEl.textContent = stageText || (isErr ? "更新失败" : "正在更新");
+    strip.classList.toggle("is-done", isDone);
+    if (stageEl) stageEl.textContent = stageText || (isErr ? "更新失败" : isDone ? "日报已生成" : "正在更新");
     if (stepsEl) {
       stepsEl.hidden = isErr;
       if (!isErr) stepsEl.querySelectorAll("[data-step-idx]").forEach((n) => {
         const i = Number(n.dataset.stepIdx || 0);
-        n.classList.toggle("is-done", stepIndex > i);
-        n.classList.toggle("is-active", stepIndex === i);
+        const done = isDone || stepIndex > i;
+        const active = !isDone && stepIndex === i;
+        n.classList.toggle("is-done", done);
+        n.classList.toggle("is-active", active);
+        active ? n.setAttribute("aria-current", "step") : n.removeAttribute("aria-current");
       });
     }
     if (elapsedEl && isErr) elapsedEl.hidden = true;
     if (errActions) errActions.hidden = !isErr;
-    isErr ? (stopElapsed(), startedAtMs = 0) : startElapsed(startedAt);
+    (isErr || isDone) ? (stopElapsed(), isErr && (startedAtMs = 0)) : startElapsed(startedAt);
   }
 
   function pollEdition(btn, strip) {
     if (editionPoller?.running()) return;
-    editionPoller = createPoller(async () => {
+    const stopAll = () => {
+      editionPoller?.stop();
+      if (editionVisibilityHandler) {
+        document.removeEventListener("visibilitychange", editionVisibilityHandler);
+        editionVisibilityHandler = null;
+      }
+    };
+    const tick = async () => {
       if (document.hidden) return;
       const res = await requestJSON("GET", "/api/status");
       if (!res.ok) return;
@@ -177,7 +191,7 @@
         updateStrip(strip, { mode: "busy", stageText: st.stage || "正在更新", stepIndex: Number(st.step_index || 1), startedAt: st.started_at || "" });
         return;
       }
-      editionPoller.stop();
+      stopAll();
       if (st.last_error) {
         setRefreshBtn(btn, false);
         updateStrip(strip, { mode: "error", stageText: st.last_error });
@@ -186,10 +200,20 @@
         updateStrip(strip, { mode: "hidden" });
         notify(st.last_result === "empty" ? "暂无新内容" : "暂无可入选的新内容", "info");
       } else {
-        stopElapsed();
-        window.location.href = st.latest_edition_id ? `/editions/${st.latest_edition_id}` : "/";
+        updateStrip(strip, { mode: "done", stageText: "日报已生成", stepIndex: 4 });
+        const target = st.latest_edition_id ? `/editions/${st.latest_edition_id}` : "/";
+        setTimeout(() => { window.location.href = target; }, 350);
       }
-    }, 1500);
+    };
+    editionPoller = createPoller(tick, 1000);
+    editionVisibilityHandler = () => {
+      if (!document.hidden) {
+        const el = $("hb-progress-elapsed");
+        if (el && startedAtMs) el.textContent = fmtElapsed(Date.now() - startedAtMs);
+        tick();
+      }
+    };
+    document.addEventListener("visibilitychange", editionVisibilityHandler);
     editionPoller.start();
   }
 
@@ -277,6 +301,7 @@
 
       if (e.target.closest("[data-action='dismiss-status']")) {
         updateStrip($("hb-progress-strip"), { mode: "hidden" });
+        postJSON("/api/status/dismiss").catch(() => {});
         return;
       }
       if (e.target.closest("[data-action='retry-edition']")) {
@@ -689,5 +714,15 @@
     initDigestToc();
     initFeedsPage();
     initSettingsPage();
+  });
+
+  window.addEventListener("pageshow", (e) => {
+    if (!e.persisted) return;
+    const b = document.querySelector("[data-action='generate-edition']");
+    const s = $("hb-progress-strip");
+    if (b && b.disabled && !editionPoller?.running()) {
+      setRefreshBtn(b, false);
+      if (s && !s.classList.contains("is-error")) updateStrip(s, { mode: "hidden" });
+    }
   });
 })();

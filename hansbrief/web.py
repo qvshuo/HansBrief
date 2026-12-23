@@ -527,6 +527,11 @@ def _register_api(app: FastAPI) -> None:
         scheduler: EditorialScheduler = request.app.state.scheduler
         return JSONResponse({"ok": True, **scheduler.get_status(_get_config(request.app))})
 
+    @app.post("/api/status/dismiss")
+    def api_dismiss_status(request: Request) -> JSONResponse:
+        request.app.state.scheduler.clear_error()
+        return JSONResponse({"ok": True})
+
     @app.post("/api/editions/generate")
     async def api_generate_edition(
         request: Request, body: GenerateEditionRequest | None = None

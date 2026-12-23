@@ -22,8 +22,7 @@ logger = logging.getLogger(__name__)
 _STEP_INDEX: dict[str, int] = {
     "sync": 1,
     "select": 2,
-    "fulltext": 3,
-    "write": 4,
+    "write": 3,
 }
 
 
@@ -32,7 +31,7 @@ class JobStatus:
     state: str = "idle"
     step: str = ""
     step_index: int = 0
-    step_total: int = 4
+    step_total: int = 3
     stage: str = ""
     started_at: str = ""
     last_error: str = ""
@@ -92,6 +91,11 @@ class EditorialScheduler:
     def _fail(self, *, last_error: str, last_result: str = "error") -> None:
         with self._status_lock:
             self._status = JobStatus(last_error=last_error, last_result=last_result)
+
+    def clear_error(self) -> None:
+        with self._status_lock:
+            if self._status.state == "idle" and self._status.last_error:
+                self._status = JobStatus()
 
     def get_status(self, config: AppConfig) -> dict[str, Any]:
         with self._status_lock:

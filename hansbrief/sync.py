@@ -532,7 +532,7 @@ def sync_feeds(
             return True, parsed.not_modified, fetched, ins, seeded
 
     if on_progress:
-        on_progress(f"正在刷新订阅（0/{total}）")
+        on_progress(f"正在刷新订阅 · 0/{total}")
 
     workers = max(1, min(RSS_FETCH_CONCURRENCY, total))
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -550,7 +550,7 @@ def sync_feeds(
                 inserted_total += ins
                 seeded_total += seeded
             if on_progress:
-                on_progress(f"正在刷新订阅（{completed}/{total}）")
+                on_progress(f"正在刷新订阅 · {completed}/{total}")
 
     with db.transaction() as conn:
         conn.execute(

@@ -144,8 +144,13 @@ def test_web_routes_edition_feeds_settings_and_exclude(
         assert client.get("/healthz").json()["status"] == "ok"
         st = client.get("/api/status").json()
         assert st["ok"] is True
+        assert st["step_total"] == 3
         for k in ("step", "step_index", "step_total", "started_at"):
             assert k in st
+        app.state.scheduler._fail(last_error="测试错误")
+        assert client.get("/api/status").json()["last_error"] == "测试错误"
+        assert client.post("/api/status/dismiss").status_code == 200
+        assert client.get("/api/status").json()["last_error"] == ""
 
         for asset in [
             "/static/vendor/basecoat.min.css",
@@ -194,8 +199,9 @@ def test_web_routes_edition_feeds_settings_and_exclude(
         assert "更新日报" in home.text
         assert "简报" not in home.text
         assert "阅读原文" not in home.text
-        for lbl in (">刷新<", ">精选<", ">全文<", ">撰写<"):
+        for lbl in (">刷新<", ">精选<", ">撰写<"):
             assert lbl in home.text, lbl
+        assert ">全文<" not in home.text
         assert 'data-action="exclude-entry"' in home.text
         assert "不感兴趣" in home.text
         assert "用模型总结" not in home.text
@@ -404,6 +410,9 @@ def test_web_routes_edition_feeds_settings_and_exclude(
         css_text = client.get("/static/app.css").text
         assert "--hb-accent" in css_text
         assert "--hb-measure" in css_text
+        assert "--hb-text-3xl" in css_text
+        assert ".hb-timeline-more[open] > .hb-timeline-toggle" in css_text
+        assert css_text.index("hb-bar-slide") < css_text.index("prefers-reduced-motion")
         for forbidden_css in ("color-mix", "1.03125rem", "font-weight: 650", ".hb-panel {", ".hb-form-actions", ".hb-nowrap", ".hb-tab-label", ".hb-row-actions { opacity", "grid-template-columns: 16rem"):
             assert forbidden_css not in css_text, forbidden_css
         assert "••••••••••••" in set_r.text
