@@ -9,10 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
-
 from hansbrief.config import AppConfig
-from hansbrief.db import Database, json_loads
+from hansbrief.db import Database
 from hansbrief.llm import LLMClient, LLMContextLengthError, LLMError
 from hansbrief.prompts import PromptLoader
 from hansbrief.text_utils import (
@@ -26,13 +24,6 @@ from hansbrief.text_utils import (
 
 logger = logging.getLogger(__name__)
 
-
-class ExcludeRuleOutput(BaseModel):
-    rule: str
-
-
-_EXCLUDE_PREFIX_RE = re.compile(r"^(?:屏蔽|过滤|不看|排除|禁止|忽略)[：:\s]*")
-_EXCLUDE_TRAILING_RE = re.compile(r"[。，,；;！!、.\s]+$")
 _IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
 _IMG_PLACEHOLDER_RE = re.compile(r"<img\b[^>]*hb-img\.local/(\d+)[^>]*>", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"^```(?:html)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
@@ -61,15 +52,6 @@ def get_translating_entry_ids(db: Database) -> set[int]:
     db_key = db.path.resolve()
     with _TRANSLATE_LOCK:
         return {eid for path, eid in _TRANSLATE_INFLIGHT if path == db_key}
-
-
-def _clean_exclude_rule(raw: str) -> str:
-    cleaned = re.sub(r"\s+", " ", (raw or "").strip())
-    cleaned = cleaned.strip("\"'「」『』《》“”‘’ ")
-    cleaned = _EXCLUDE_PREFIX_RE.sub("", cleaned)
-    cleaned = _EXCLUDE_TRAILING_RE.sub("", cleaned)
-    cleaned = cleaned.strip("\"'「」『』《》“”‘’ ")
-    return cleaned[:24].strip()
 
 
 def _strip_code_fence(text: str) -> str:
@@ -132,50 +114,6 @@ def _restore_images(translated_html: str, mapping: dict[str, str]) -> str:
     if missing:
         restored = restored + "".join(f"<p>{tag}</p>" for tag in missing)
     return restored
-
-
-def summarize_exclude_rule(
-    db: Database,
-    config: AppConfig,
-    llm: LLMClient,
-    prompts: PromptLoader,
-    entry_id: int,
-) -> dict[str, Any]:
-    with db.read() as conn:
-        row = conn.execute(
-            "SELECT raw_title, zh_title, feed_title, plain_text, raw_meta_json FROM entries WHERE id = ?",
-            (entry_id,),
-        ).fetchone()
-    if not row:
-        raise ValueError("找不到该文章")
-
-    existing = "、".join(config.editorial.excludes) or "无"
-    title = (row["zh_title"] or row["raw_title"] or "").strip()
-    summary = (row["plain_text"] or "").strip()[:500]
-    feed_title = (row["feed_title"] or "未知来源").strip()
-    raw_tags = json_loads(row["raw_meta_json"], {}).get("tags") or []
-    tags_str = "、".join(str(t).strip() for t in raw_tags[:8] if str(t).strip()) or "无"
-
-    loaded = prompts.get("exclude_rule")
-    user_prompt = (
-        f"已有过滤规则：{existing}\n\n"
-        f"来源：{feed_title}\n"
-        f"标题：{title}\n"
-        f"标签：{tags_str}\n"
-        f"摘要：{summary}"
-    )
-    result, cached = llm.complete_json(
-        task_name="exclude_rule",
-        system_prompt=loaded.content,
-        user_prompt=user_prompt,
-        prompt_version=loaded.version,
-        schema_cls=ExcludeRuleOutput,
-        cache_hint=f"entry:{entry_id}",
-    )
-    rule = _clean_exclude_rule(result.rule)
-    if not rule:
-        raise LLMError("暂时无法提炼过滤规则，请稍后重试")
-    return {"rule": rule, "cached": cached}
 
 
 def _translate_html_blocks(

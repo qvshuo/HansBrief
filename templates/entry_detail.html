@@ -33,6 +33,8 @@
       </div>
     </div>
 
+    {% set show_entry_actions = not is_multi_source and entry.url %}
+    {% if show_view_tabs or show_entry_actions %}
     <div class="hb-entry-toolbar">
       {% if show_view_tabs %}
       <div class="tabs" id="entry-view-tabs">
@@ -46,16 +48,18 @@
           <button type="button" role="tab" id="entry-tab-original" aria-controls="entry-panel-original" aria-selected="{{ 'true' if default_tab == 'original' else 'false' }}" tabindex="{{ '0' if default_tab == 'original' else '-1' }}">{% if is_multi_source %}原文 ({{ source_entries | length }}){% else %}原文{% endif %}</button>
         </nav>
       </div>
+      {% endif %}
+      {% if show_view_tabs and show_entry_actions %}
       <span class="hb-toolbar-sep" aria-hidden="true"></span>
       {% endif %}
+      {% if show_entry_actions %}
       <div class="hb-row">
-        {% if not is_multi_source and entry.url %}
-          <a href="{{ entry.url }}" target="_blank" rel="noopener noreferrer" class="btn" data-variant="outline">原网页 ↗</a>
-          <button type="button" class="btn" data-variant="outline" data-action="fetch-fulltext" data-entry-id="{{ entry.id }}">获取全文</button>
-        {% endif %}
-        <button type="button" class="btn" data-variant="ghost" data-action="exclude-entry" data-entry-id="{{ entry.id }}">不感兴趣</button>
+        <a href="{{ entry.url }}" target="_blank" rel="noopener noreferrer" class="btn" data-variant="outline">原网页 ↗</a>
+        <button type="button" class="btn" data-variant="outline" data-action="fetch-fulltext" data-entry-id="{{ entry.id }}">获取全文</button>
       </div>
+      {% endif %}
     </div>
+    {% endif %}
   </header>
 
   <div class="hb-entry-body">

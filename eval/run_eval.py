@@ -30,6 +30,8 @@ def run_evaluation(samples_path: Path | None = None) -> dict[str, Any]:
         db = Database(Path(tmp) / "eval.db")
         db.initialize()
         config = AppConfig()
+        config.llm.general.base_url = "https://api.openai.com/v1"
+        config.llm.general.model = "gpt-6-luna"
         config.llm.general.api_key = "eval-mock-key"
         prompts = PromptLoader()
 

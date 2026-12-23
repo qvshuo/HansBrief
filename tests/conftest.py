@@ -19,6 +19,8 @@ def tmp_db(tmp_path: Path) -> Database:
 @pytest.fixture()
 def tmp_config_path(tmp_path: Path) -> Path:
     cfg = AppConfig()
+    cfg.llm.general.base_url = "https://api.openai.com/v1"
+    cfg.llm.general.model = "gpt-6-luna"
     cfg.llm.general.api_key = "test-llm-secret-key"
     path = tmp_path / "config.json"
     save_config(cfg, path)
@@ -28,5 +30,7 @@ def tmp_config_path(tmp_path: Path) -> Path:
 @pytest.fixture()
 def app_config() -> AppConfig:
     cfg = AppConfig()
+    cfg.llm.general.base_url = "https://api.openai.com/v1"
+    cfg.llm.general.model = "gpt-6-luna"
     cfg.llm.general.api_key = "test-llm-secret-key"
     return cfg

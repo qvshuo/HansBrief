@@ -217,26 +217,6 @@
     editionPoller.start();
   }
 
-  function setExcludeUI(btn, excluded, rule = "") {
-    const entryId = btn.dataset.entryId;
-    const itemEl = btn.closest(".hb-item");
-    const actionsEl = btn.closest(".hb-item-actions");
-    if (itemEl && actionsEl) {
-      itemEl.classList.toggle("is-excluded", excluded);
-      const next = makeEl("button", "hb-mute-btn", excluded ? "撤销" : "不感兴趣");
-      next.type = "button";
-      next.dataset.action = excluded ? "undo-exclude" : "exclude-entry";
-      next.dataset.entryId = entryId;
-      if (excluded) next.dataset.rule = rule;
-      actionsEl.replaceChildren(...(excluded ? [makeEl("span", "hb-mute-label", `已减少同类：${rule}`), next] : [next]));
-    } else {
-      btn.disabled = false;
-      btn.textContent = excluded ? "已减少同类 · 撤销" : "不感兴趣";
-      btn.dataset.action = excluded ? "undo-exclude" : "exclude-entry";
-      excluded ? (btn.dataset.rule = rule) : delete btn.dataset.rule;
-    }
-  }
-
   const translationPollers = new Map();
 
   function applyTranslatedTitle(zhTitle) {
@@ -391,26 +371,6 @@
         if (res.ok) location.reload();
         else { delBtn.disabled = false; notify(res.data.error || "删除失败", "error"); }
         return;
-      }
-
-      const exBtn = e.target.closest("[data-action='exclude-entry']");
-      if (exBtn) {
-        const res = await withBusy(exBtn, "处理中…", () => postJSON(`/api/entries/${exBtn.dataset.entryId}/exclude`, {}));
-        if (res.ok) {
-          const rule = res.data.rule || "";
-          notify(res.data.added ? `已过滤同类：${rule}` : "已在过滤规则中", res.data.added ? "success" : "info");
-          setExcludeUI(exBtn, true, rule);
-        } else notify(res.data.error || "操作失败", "error");
-        return;
-      }
-
-      const undoBtn = e.target.closest("[data-action='undo-exclude']");
-      if (undoBtn) {
-        const rule = undoBtn.dataset.rule || "";
-        undoBtn.disabled = true;
-        const res = await postJSON("/api/excludes/remove", { rule });
-        if (res.ok) { notify("已撤销", "info"); setExcludeUI(undoBtn, false); }
-        else { undoBtn.disabled = false; notify(res.data.error || "撤销失败", "error"); }
       }
     });
 
@@ -668,9 +628,14 @@
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       const base = val("llm-general-base-url"), model = val("llm-general-model");
-      if (!base || !model) { markInvalid(base ? "llm-general-model" : "llm-general-base-url"); return notify("请填写通用模型的接口地址与模型名称", "error"); }
+      const generalKey = readKey("llm-general-api-key");
+      const hasGeneralKey = Boolean(generalKey.api_key) || ($("llm-general-api-key")?.dataset.masked === "true" && !generalKey.clear_api_key);
+      if ((base || model || hasGeneralKey) && (!base || !model)) {
+        markInvalid(base ? "llm-general-model" : "llm-general-base-url");
+        return notify("请填写通用模型的接口地址与模型名称", "error");
+      }
       const res = await postJSON("/api/settings", {
-        general: { base_url: base, model, ...readKey("llm-general-api-key") },
+        general: { base_url: base, model, ...generalKey },
         translate: { base_url: val("llm-translate-base-url"), model: val("llm-translate-model"), ...readKey("llm-translate-api-key") },
         excludes: val("editorial-excludes").split(/\n/).map((s) => s.trim()).filter(Boolean),
         schedule_time: val("edition-schedule") || "08:00",

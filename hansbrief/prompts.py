@@ -10,7 +10,6 @@ PROMPT_NAMES: frozenset[str] = frozenset(
     {
         "editorial_select",
         "editorial_write",
-        "exclude_rule",
         "translate_content",
         "translate_title",
     }

@@ -17,7 +17,6 @@ from pydantic import BaseModel, ValidationError
 from hansbrief.actions import (
     get_translating_entry_ids,
     is_entry_translating,
-    summarize_exclude_rule,
     translate_entry_full,
 )
 from hansbrief.config import (
@@ -40,6 +39,7 @@ from hansbrief.text_utils import (
     build_highlight_snippet,
     format_local_date,
     format_local_dt,
+    html_to_text,
     sanitize_html,
 )
 
@@ -94,10 +94,6 @@ class FeedUpdateRequest(BaseModel):
     site_url: str | None = None
     fetch_fulltext: bool | None = None
     enabled: bool | None = None
-
-
-class ExcludeRemoveRequest(BaseModel):
-    rule: str
 
 
 def _project_root() -> Path:
@@ -327,18 +323,23 @@ def _register_pages(app: FastAPI) -> None:
                 active_feed = dict(frow)
                 where_clause = "WHERE e.feed_id = ?"
                 params.append(feed_id)
-            total = int(
-                conn.execute(
-                    f"SELECT COUNT(*) FROM entries e {where_clause}",
-                    params,
-                ).fetchone()[0]
-            )
+            count_row = conn.execute(
+                f"""
+                SELECT COUNT(*), COALESCE(SUM(CASE WHEN e.status = 'inbox' THEN 1 ELSE 0 END), 0)
+                FROM entries e {where_clause}
+                """,
+                params,
+            ).fetchone()
+            total = int(count_row[0])
+            inbox_count = int(count_row[1])
+            has_editions = conn.execute("SELECT 1 FROM editions LIMIT 1").fetchone() is not None
             total_pages = max(1, (total + per_page - 1) // per_page)
             page = min(page, total_pages)
             offset = (page - 1) * per_page
             rows = conn.execute(
                 f"""
                 SELECT e.id, e.feed_id, e.feed_title, e.url, e.raw_title, e.zh_title,
+                       e.language, substr(e.zh_full_translation, 1, 2400) AS zh_full_translation,
                        substr(e.plain_text, 1, 240) AS plain_text, e.published_at,
                        e.briefed_edition_id, ed.edition_no
                 FROM entries e
@@ -349,11 +350,39 @@ def _register_pages(app: FastAPI) -> None:
                 """,
                 [*params, per_page, offset],
             ).fetchall()
+            fallback_ed_ids = sorted(
+                {
+                    int(r["briefed_edition_id"])
+                    for r in rows
+                    if not r["zh_full_translation"]
+                    and r["language"] != "zh"
+                    and r["briefed_edition_id"] is not None
+                }
+            )
+            editions_by_id: dict[int, dict[str, Any]] = {}
+            if fallback_ed_ids:
+                ph = ",".join("?" for _ in fallback_ed_ids)
+                for er in conn.execute(
+                    f"SELECT id, snapshot_json FROM editions WHERE id IN ({ph})",
+                    fallback_ed_ids,
+                ).fetchall():
+                    editions_by_id[int(er["id"])] = json_loads(er["snapshot_json"], {})
 
         entries = []
         for r in rows:
             item = dict(r)
-            excerpt = " ".join((item.get("plain_text") or "").split())
+            excerpt_src = ""
+            if item.get("zh_full_translation"):
+                excerpt_src = html_to_text(item["zh_full_translation"])
+            if not excerpt_src and item.get("language") != "zh":
+                ed_id = item.get("briefed_edition_id")
+                if ed_id is not None and int(ed_id) in editions_by_id:
+                    story = _find_story_in_snapshot(editions_by_id[int(ed_id)], int(item["id"]))
+                    if story:
+                        excerpt_src = story.get("summary") or ""
+            if not excerpt_src:
+                excerpt_src = item.get("plain_text") or ""
+            excerpt = " ".join(excerpt_src.split())
             item["excerpt"] = (excerpt[:160] + "…") if len(excerpt) > 160 else excerpt
             entries.append(item)
 
@@ -367,6 +396,8 @@ def _register_pages(app: FastAPI) -> None:
                 "page_title": page_title,
                 "entries": entries,
                 "total": total,
+                "inbox_count": inbox_count,
+                "has_editions": has_editions,
                 "page": page,
                 "total_pages": total_pages,
                 "active_feed": active_feed,
@@ -797,62 +828,6 @@ def _register_api(app: FastAPI) -> None:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
         finally:
             llm.close()
-
-    @app.post("/api/entries/{entry_id}/exclude")
-    def api_exclude_entry(request: Request, entry_id: int) -> JSONResponse:
-        config = _get_config(request.app)
-        if not config.is_llm_ready("exclude_rule"):
-            return JSONResponse({"ok": False, "error": "请先前往「设置」配置通用模型"}, status_code=400)
-        db: Database = request.app.state.db
-        llm = LLMClient(db, config)
-        try:
-            result = summarize_exclude_rule(db, config, llm, request.app.state.prompts, entry_id)
-            rule = result["rule"]
-            added = False
-
-            def _add_rule(cfg: AppConfig) -> None:
-                nonlocal added
-                if rule not in cfg.editorial.excludes:
-                    cfg.editorial.excludes.append(rule)
-                    added = True
-
-            updated = update_config(_add_rule, request.app.state.config_path)
-            return JSONResponse(
-                {
-                    "ok": True,
-                    "rule": rule,
-                    "added": added,
-                    "excludes": list(updated.editorial.excludes),
-                }
-            )
-        except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
-        except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
-        finally:
-            llm.close()
-
-    @app.post("/api/excludes/remove")
-    def api_remove_exclude_rule(request: Request, body: ExcludeRemoveRequest) -> JSONResponse:
-        target = body.rule.strip()
-        removed = False
-
-        def _remove_rule(cfg: AppConfig) -> None:
-            nonlocal removed
-            if not target:
-                return
-            before = len(cfg.editorial.excludes)
-            cfg.editorial.excludes = [r for r in cfg.editorial.excludes if r != target]
-            removed = len(cfg.editorial.excludes) < before
-
-        updated = update_config(_remove_rule, request.app.state.config_path)
-        return JSONResponse(
-            {
-                "ok": True,
-                "removed": removed,
-                "excludes": list(updated.editorial.excludes),
-            }
-        )
 
 
 def create_app(

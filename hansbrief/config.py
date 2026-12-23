@@ -76,8 +76,9 @@ _TRANSLATE_TASKS = frozenset({"translate_content", "translate_title"})
 
 def _default_general_profile() -> LLMProfile:
     return LLMProfile(
-        base_url="https://api.openai.com/v1",
-        model="gpt-6-luna",
+        base_url="",
+        api_key="",
+        model="",
         temperature=0.2,
     )
 
@@ -98,7 +99,11 @@ class LLMConfig(BaseModel):
     @field_validator("general")
     @classmethod
     def _validate_general(cls, profile: LLMProfile) -> LLMProfile:
-        if not profile.model.strip():
+        if not (profile.base_url or profile.model or profile.resolve_api_key()):
+            return profile
+        if not profile.base_url:
+            raise ValueError("通用模型接口地址不能为空")
+        if not profile.model:
             raise ValueError("通用模型名称不能为空")
         return profile
 
@@ -155,7 +160,7 @@ class EditionConfig(BaseModel):
     def _validate_schedule_time(cls, value: str) -> str:
         cleaned = value.strip()
         if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", cleaned):
-            raise ValueError("更新时间格式应为 24 小时制，例如 08:00")
+            raise ValueError("生成时间格式应为 24 小时制，例如 08:00")
         return cleaned
 
 

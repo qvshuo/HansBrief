@@ -90,7 +90,6 @@ body { -webkit-font-smoothing: antialiased; }
   .hb-toc a,
   .hb-toc summary,
   .hb-timeline-toggle,
-  .hb-mute-btn,
   .hb-mini-timeline-node a,
   .hb-delta a
 ):focus-visible {
@@ -163,7 +162,6 @@ body { -webkit-font-smoothing: antialiased; }
 .hb-progress-strip.is-done .hb-progress-dot::after,
 .hb-progress-strip.is-error .hb-progress-dot::after { display: none; }
 .hb-progress-right, .hb-progress-actions { display: inline-flex; align-items: center; gap: var(--hb-space-2); flex-shrink: 0; }
-.hb-mute-btn { padding: 0; border: 0; background: transparent; font-size: var(--hb-text-sm); cursor: pointer; white-space: nowrap; }
 .hb-progress-steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--hb-space-3); }
 .hb-progress-step { display: flex; flex-direction: column; gap: var(--hb-space-2); min-width: 0; }
 .hb-progress-bar { position: relative; display: block; height: 3px; border-radius: 9999px; background: var(--hb-surface-3); overflow: hidden; transition: background-color 200ms ease; }
@@ -210,22 +208,9 @@ body { -webkit-font-smoothing: antialiased; }
 .hb-feed-list { display: flex; flex-direction: column; gap: var(--hb-space-6); }
 .hb-item { display: flex; flex-direction: column; gap: var(--hb-space-4); scroll-margin-top: calc(var(--hb-header-h) + var(--hb-space-6)); }
 .hb-item + .hb-item { padding-top: var(--hb-space-6); border-top: 1px solid var(--hb-border-subtle); }
-.hb-item.is-excluded { opacity: 0.5; }
 .hb-item-head { display: flex; align-items: center; justify-content: space-between; gap: var(--hb-space-2) var(--hb-space-4); }
 .hb-item-head > .hb-meta { min-width: 0; flex: 1; flex-wrap: nowrap; overflow: hidden; }
 .hb-source-names { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hb-item-actions { display: inline-flex; align-items: center; gap: var(--hb-space-2); flex-shrink: 0; }
-.hb-mute-btn { line-height: 1.4; color: var(--hb-ink-3); }
-.hb-mute-btn:hover, .hb-mute-btn:focus-visible { color: var(--hb-ink); }
-.hb-mute-label { font-size: var(--hb-text-sm); line-height: 1.4; color: var(--hb-ink-3); }
-
-@media (hover: hover) {
-  .hb-item .hb-mute-btn { opacity: 0; pointer-events: none; }
-  .hb-item:hover .hb-mute-btn, .hb-item:focus-within .hb-mute-btn, .hb-item.is-excluded .hb-mute-btn { opacity: 1; pointer-events: auto; }
-}
-@media (hover: none) {
-  .hb-mute-btn { display: inline-flex; align-items: center; min-height: var(--hb-space-8); padding-inline: var(--hb-space-2); margin-inline: calc(var(--hb-space-2) * -1); margin-block: calc(var(--hb-space-2) * -0.5); }
-}
 
 .hb-row-actions .btn:not(.hb-danger) { color: var(--hb-ink-2); }
 tr:hover .hb-row-actions .btn:not(.hb-danger), tr:focus-within .hb-row-actions .btn:not(.hb-danger) { color: var(--hb-ink); }

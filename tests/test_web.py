@@ -202,8 +202,8 @@ def test_web_routes_edition_feeds_settings_and_exclude(
         for lbl in (">刷新<", ">精选<", ">撰写<"):
             assert lbl in home.text, lbl
         assert ">全文<" not in home.text
-        assert 'data-action="exclude-entry"' in home.text
-        assert "不感兴趣" in home.text
+        assert 'data-action="exclude-entry"' not in home.text
+        assert "不感兴趣" not in home.text
         assert "用模型总结" not in home.text
         assert client.get("/tasks").status_code == 404
         assert client.get("/history").status_code == 404
@@ -229,7 +229,10 @@ def test_web_routes_edition_feeds_settings_and_exclude(
         ent_r = client.get("/entries")
         assert ent_r.status_code == 200
         assert "共 2 篇" in ent_r.text
+        assert "自上次生成日报后新增 1 篇" in ent_r.text
         assert 'class="hb-excerpt"' in ent_r.text
+        assert "修复 CVE-2026-9999 缓冲区溢出" in ent_r.text
+        assert "Linux kernel fixed CVE-2026-9999" not in ent_r.text
         assert "篇文章" not in ent_r.text
         assert 'id="hb-entries-feed-select"' not in ent_r.text
         assert 'href="/entries?feed_id=1"' in ent_r.text
@@ -244,7 +247,8 @@ def test_web_routes_edition_feeds_settings_and_exclude(
         er = client.get(f"/entries/{eid}")
         assert er.status_code == 200
         assert "hb-entry-toolbar" in er.text
-        assert "hb-toolbar-sep" in er.text
+        assert "hb-toolbar-sep" not in er.text
+        assert "不感兴趣" not in er.text
         assert "entry-tab-summary" in er.text
         assert 'href="/entries?feed_id=1"' in er.text
         assert "2026年12月22日 08:00" in er.text
@@ -344,6 +348,7 @@ def test_web_routes_edition_feeds_settings_and_exclude(
             en_unbriefed_id = int(ecur_en.lastrowid)
         en_page = client.get(f"/entries/{en_unbriefed_id}")
         assert en_page.status_code == 200
+        assert "hb-toolbar-sep" in en_page.text
         tr_status = client.get(f"/api/entries/{en_unbriefed_id}/translation")
         assert tr_status.status_code == 200
         assert tr_status.json()["translating"] is False
@@ -354,6 +359,25 @@ def test_web_routes_edition_feeds_settings_and_exclude(
         assert 'id="entry-tab-translation" aria-controls="entry-panel-translation" aria-selected="true"' in en_tabs
         assert 'id="entry-panel-translation" aria-labelledby="entry-tab-translation" >' in en_page.text
         assert 'id="entry-panel-original" aria-labelledby="entry-tab-original" hidden>' in en_page.text
+
+        with app.state.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE entries
+                SET zh_title = ?, zh_full_translation = ?
+                WHERE id = ?
+                """,
+                (
+                    "英文未入报译文标题",
+                    '<figure><img src="https://sec.example/pic.png" /></figure><p>这是英文文章的中文译文首段内容。</p>',
+                    en_unbriefed_id,
+                ),
+            )
+        ent_tr_r = client.get("/entries")
+        assert ent_tr_r.status_code == 200
+        assert "英文未入报译文标题" in ent_tr_r.text
+        assert "这是英文文章的中文译文首段内容。" in ent_tr_r.text
+        assert "Original English content." not in ent_tr_r.text
 
         # Chinese entries hide translation tab & button
         with app.state.db.transaction() as conn:
@@ -395,7 +419,9 @@ def test_web_routes_edition_feeds_settings_and_exclude(
         assert set_r.text.count('placeholder="gpt-6-luna"') == 2
         assert "hy-mt" not in set_r.text
         assert 'placeholder="gpt-4.1-mini"' not in set_r.text
-        assert ">日报更新时间<" in set_r.text
+        assert 'placeholder="每行一条"' in set_r.text
+        assert ">日报生成时间<" in set_r.text
+        assert "日报更新时间" not in set_r.text
         assert ">时区设置<" in set_r.text
         assert "每日更新时间" not in set_r.text
         assert 'class="card"' not in set_r.text
@@ -476,23 +502,9 @@ def test_web_routes_edition_feeds_settings_and_exclude(
         assert "时区格式无效" in bad_err
         assert "ValidationError" not in bad_err and "Value error" not in bad_err
 
-        # Exclude API with mocked LLM
-        orig_llm = web_mod.LLMClient
-        mock_t = httpx.MockTransport(
-            lambda _r: httpx.Response(
-                200, json={"choices": [{"message": {"content": json.dumps({"rule": "安全漏洞快讯"}, ensure_ascii=False)}}]}
-            )
-        )
-        web_mod.LLMClient = lambda d, c: orig_llm(d, c, transport=mock_t)
-        try:
-            ex1 = client.post(f"/api/entries/{eid}/exclude")
-            assert ex1.status_code == 200 and ex1.json()["added"] is True
-            ex2 = client.post(f"/api/entries/{eid}/exclude")
-            assert ex2.status_code == 200 and ex2.json()["added"] is False
-        finally:
-            web_mod.LLMClient = orig_llm
-        rm = client.post("/api/excludes/remove", json={"rule": "安全漏洞快讯"})
-        assert rm.status_code == 200 and rm.json()["removed"] is True
+        # Excluded entry endpoints are removed
+        assert client.post(f"/api/entries/{eid}/exclude").status_code == 404
+        assert client.post("/api/excludes/remove", json={"rule": "x"}).status_code == 404
         assert client.post("/api/curation/excludes/remove", json={"rule": "x"}).status_code == 404
 
         # Deleting a feed purges its entry FTS5 rows
@@ -506,10 +518,33 @@ def test_web_routes_edition_feeds_settings_and_exclude(
 def test_empty_home_select_preserves_placeholder(
     tmp_path: Path, tmp_config_path: Path
 ) -> None:
-    app = create_app(db_path=tmp_path / "empty.db", config_path=tmp_config_path, start_scheduler=False)
+    empty_cfg_path = tmp_path / "empty_config.json"
+    app = create_app(db_path=tmp_path / "empty.db", config_path=empty_cfg_path, start_scheduler=False)
     with TestClient(app) as client:
         r = client.get("/")
         assert r.status_code == 200
         assert 'data-placeholder="暂无日报"' in r.text
         assert '<span class="text-muted-foreground">暂无日报</span>' in r.text
         assert 'id="hb-edition-select-trigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="hb-edition-select-listbox" disabled' in r.text
+
+        sr = client.get("/settings")
+        assert sr.status_code == 200
+        assert 'id="llm-general-base-url" type="url" class="input" value="" placeholder="https://api.openai.com/v1"' in sr.text
+        assert 'id="llm-general-model" type="text" class="input" value="" placeholder="gpt-6-luna"' in sr.text
+        assert 'placeholder="每行一条"' in sr.text
+
+        save_empty_llm = client.post(
+            "/api/settings",
+            json={
+                "general": {"base_url": "", "model": "", "api_key": ""},
+                "translate": {"base_url": "", "model": "", "api_key": ""},
+                "excludes": ["促销广告"],
+                "schedule_time": "09:00",
+                "timezone": "Asia/Shanghai",
+            },
+        )
+        assert save_empty_llm.status_code == 200
+        saved_cfg = load_config(empty_cfg_path)
+        assert saved_cfg.editorial.excludes == ["促销广告"]
+        assert saved_cfg.edition.schedule_time == "09:00"
+        assert saved_cfg.is_llm_ready() is False

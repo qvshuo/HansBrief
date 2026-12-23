@@ -6,6 +6,7 @@
       <h1 class="hb-h1">文章</h1>
       <div class="hb-meta">
         <span>共 {{ total }} 篇</span>
+        {% if has_editions %}<span class="hb-dot">自上次生成日报后新增 {{ inbox_count }} 篇</span>{% endif %}
         {% if active_feed %}
         <span class="hb-dot">{{ active_feed.title or active_feed.feed_url }}</span>
         <span class="hb-dot"><a href="/entries" class="hb-source-link">查看全部</a></span>

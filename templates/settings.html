@@ -16,11 +16,11 @@
       <div class="hb-stack-4">
         <label class="hb-field">
           <span class="label">接口地址</span>
-          <input id="llm-general-base-url" type="url" class="input" value="{{ general_profile.base_url }}" placeholder="https://api.openai.com/v1" required />
+          <input id="llm-general-base-url" type="url" class="input" value="{{ general_profile.base_url }}" placeholder="https://api.openai.com/v1" />
         </label>
         <label class="hb-field">
           <span class="label">模型名称</span>
-          <input id="llm-general-model" type="text" class="input" value="{{ general_profile.model }}" placeholder="gpt-6-luna" required />
+          <input id="llm-general-model" type="text" class="input" value="{{ general_profile.model }}" placeholder="gpt-6-luna" />
         </label>
         <label class="hb-field">
           <span class="label">API 密钥</span>
@@ -74,13 +74,13 @@
         <span id="hb-excludes-count" class="hb-caption hb-muted"{% if not config.editorial.excludes %} hidden{% endif %}>{{ config.editorial.excludes | length }} 条</span>
       </div>
       <div class="hb-stack-4">
-        <textarea id="editorial-excludes" rows="4" class="textarea" aria-labelledby="heading-editorial-excludes" placeholder="每行一条过滤规则">{{ config.editorial.excludes | join('\n') }}</textarea>
+        <textarea id="editorial-excludes" rows="4" class="textarea" aria-labelledby="heading-editorial-excludes" placeholder="每行一条">{{ config.editorial.excludes | join('\n') }}</textarea>
       </div>
     </section>
 
     <section class="hb-settings-section">
       <div class="hb-settings-head">
-        <h2 id="heading-edition-schedule">日报更新时间</h2>
+        <h2 id="heading-edition-schedule">日报生成时间</h2>
       </div>
       <div class="hb-stack-4">
         <input id="edition-schedule" type="text" inputmode="numeric" maxlength="5" class="input" aria-labelledby="heading-edition-schedule" value="{{ config.edition.schedule_time }}" placeholder="08:00" />

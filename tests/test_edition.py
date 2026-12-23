@@ -9,7 +9,7 @@ import httpx
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from hansbrief.actions import summarize_exclude_rule, translate_entry_full
+from hansbrief.actions import translate_entry_full
 from hansbrief.config import AppConfig, load_config
 from hansbrief.db import Database, utc_now_iso
 from hansbrief.edition import count_unbriefed_entries, generate_edition
@@ -242,10 +242,14 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
     assert item2["divergence"] == "与官方修复声明存在边界分歧"
 
 
-def test_exclude_rule_translate_adaptive_and_config(
+def test_translate_adaptive_and_config(
     tmp_db: Database, tmp_config_path: Path, app_config: AppConfig
 ) -> None:
-    assert AppConfig().editorial.excludes == []
+    empty_cfg = AppConfig()
+    assert empty_cfg.editorial.excludes == []
+    assert empty_cfg.llm.general.base_url == ""
+    assert empty_cfg.llm.general.model == ""
+    assert empty_cfg.is_llm_ready() is False
     bad = app_config.storage_dict()
     bad["llm"]["general"]["model"] = "  "
     with pytest.raises(ValidationError):
@@ -312,26 +316,6 @@ def test_exclude_rule_translate_adaptive_and_config(
     prev_chunks = chunks
     tr_cached = translate_entry_full(tmp_db, app_config, llm_tr, PromptLoader(), eid)
     assert tr_cached["cached"] is True and chunks == prev_chunks
-
-    with tmp_db.transaction() as conn:
-        conn.execute(
-            "UPDATE entries SET raw_meta_json = ? WHERE id = ?",
-            (json.dumps({"tags": ["Deals", "Cloud"]}, ensure_ascii=False), eid),
-        )
-    seen_exclude_prompt = ""
-
-    def ex_handler(req: httpx.Request) -> httpx.Response:
-        nonlocal seen_exclude_prompt
-        seen_exclude_prompt = json.loads(req.content.decode("utf-8"))["messages"][1]["content"]
-        return httpx.Response(
-            200,
-            json={"choices": [{"message": {"content": json.dumps({"rule": "屏蔽：「主机促销广告」。"}, ensure_ascii=False)}}]},
-        )
-
-    llm_ex = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(ex_handler))
-    ex_res = summarize_exclude_rule(tmp_db, app_config, llm_ex, PromptLoader(), eid)
-    assert ex_res["rule"] == "主机促销广告"
-    assert "标签：Deals、Cloud" in seen_exclude_prompt
 
     class Out(BaseModel):
         ok: bool
@@ -761,4 +745,16 @@ def test_pipeline_guardrails_neardup_interleave_ids_and_groups(
     with tmp_db.read() as conn:
         sup_row = conn.execute("SELECT status FROM entries WHERE id = ?", (reprint_a,)).fetchone()
     assert sup_row["status"] == "archived"
+
+    from hansbrief.edition import _estimate_reading_minutes
+
+    assert _estimate_reading_minutes("导读。" * 30, [{"title": "短标题", "summary": "简短内容"}]) == 1
+    mixed_items = [
+        {
+            "title": "Linux 7.5 与 OpenAI API 更新",
+            "summary": ("测" * 1200) + " CVE-2026-9999 " + ("评" * 1180),
+            "facts": [{"claim": "性能提升显著"}],
+        }
+    ]
+    assert _estimate_reading_minutes("导读", mixed_items) == 6
 

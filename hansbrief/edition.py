@@ -72,12 +72,28 @@ class EditionOutput(BaseModel):
     groups: list[EditionGroupOutput] = Field(default_factory=list)
 
 
-def _estimate_item_minutes(depth: str) -> float:
-    if depth == "deep":
-        return 1.3
-    if depth == "standard":
-        return 0.8
-    return 0.35
+_RE_READABLE_CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_RE_READABLE_WORD = re.compile(r"[A-Za-z0-9]+(?:[._'-][A-Za-z0-9]+)*")
+_READING_UNITS_PER_MINUTE = 400
+
+
+def _count_readable_units(text: str) -> int:
+    if not text:
+        return 0
+    return len(_RE_READABLE_CJK.findall(text)) + len(_RE_READABLE_WORD.findall(text))
+
+
+def _estimate_reading_minutes(lead: str, items: list[dict[str, Any]]) -> int:
+    parts: list[str] = [lead]
+    for it in items:
+        parts.append(it.get("title") or "")
+        parts.append(it.get("summary") or "")
+        parts.append(it.get("delta_note") or "")
+        parts.append(it.get("divergence") or "")
+        for fact in it.get("facts") or []:
+            parts.append(fact.get("claim") or "")
+    total_units = sum(_count_readable_units(p) for p in parts if p)
+    return max(1, round(total_units / _READING_UNITS_PER_MINUTE))
 
 
 def count_unbriefed_entries(db: Database) -> int:
@@ -694,10 +710,9 @@ def generate_edition(
     )
 
     total_items = len(all_items_flat)
-    total_minutes = sum(_estimate_item_minutes(it["depth"]) for it in all_items_flat)
-    est_minutes = max(1, round(total_minutes))
     edition_title = _strip_internal_ids(written.title)
     edition_lead = _strip_internal_ids(written.lead)
+    est_minutes = _estimate_reading_minutes(edition_lead, all_items_flat)
     archived_ids = [eid for eid in pool_ids if eid not in selected_entry_ids] + suppressed_dup_ids
 
     with db.transaction() as conn:
