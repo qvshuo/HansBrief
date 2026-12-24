@@ -32,7 +32,7 @@
         <tr>
           <th>订阅</th>
           <th>文章</th>
-          <th>获取全文</th>
+          <th>自动获取全文</th>
           <th>启用</th>
           <th class="hb-align-right">操作</th>
         </tr>
@@ -56,7 +56,7 @@
           </td>
           <td class="hb-muted hb-tabular"><a href="/entries?feed_id={{ f.feed_id }}" class="hb-source-link">{{ f.entry_count }} 篇</a></td>
           <td>
-            <input type="checkbox" role="switch" class="input" data-action="feed-fulltext" data-feed-id="{{ f.feed_id }}" {% if f.fetch_fulltext %}checked{% endif %} aria-label="获取全文 {{ f.title or f.feed_url }}" />
+            <input type="checkbox" role="switch" class="input" data-action="feed-fulltext" data-feed-id="{{ f.feed_id }}" {% if f.fetch_fulltext %}checked{% endif %} aria-label="自动获取全文 {{ f.title or f.feed_url }}" />
           </td>
           <td>
             <input type="checkbox" role="switch" class="input" data-action="feed-enabled" data-feed-id="{{ f.feed_id }}" {% if f.enabled %}checked{% endif %} aria-label="启用 {{ f.title or f.feed_url }}" />
@@ -99,6 +99,7 @@
         </label>
         <div id="feed-discover-results" class="hb-stack-2" hidden></div>
       </form>
+      <p class="hb-dialog-feedback hb-caption hb-break" role="status"></p>
     </section>
     <footer class="hb-dialog-footer-split">
       <button id="btn-discover-feed" type="button" class="btn" data-variant="ghost">查找</button>
@@ -134,6 +135,7 @@
           <input id="feed-edit-site-url" type="url" class="input" placeholder="https://example.com" />
         </label>
       </form>
+      <p class="hb-dialog-feedback hb-caption hb-break" role="status"></p>
     </section>
     <footer>
       <button type="button" class="btn" data-variant="outline" data-close-dialog="hb-edit-feed-dialog">取消</button>
@@ -151,6 +153,7 @@
       <h2 id="hb-opml-title">导入 OPML</h2>
     </header>
     <section class="hb-stack-4">
+      <p class="hb-dialog-feedback hb-caption hb-break" role="status"></p>
       <div class="tabs" id="opml-tabs">
         <nav role="tablist" aria-orientation="horizontal">
           <button type="button" role="tab" id="opml-tab-file" aria-controls="opml-panel-file" aria-selected="true" tabindex="0">上传文件</button>

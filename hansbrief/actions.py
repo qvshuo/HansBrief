@@ -4,14 +4,13 @@ import html
 import logging
 import re
 import threading
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from hansbrief.config import AppConfig
 from hansbrief.db import Database
-from hansbrief.llm import LLMClient, LLMContextLengthError, LLMError
+from hansbrief.llm import LLMClient, LLMLengthError, LLMError
 from hansbrief.prompts import PromptLoader
 from hansbrief.text_utils import (
     detect_language,
@@ -30,16 +29,7 @@ _CODE_FENCE_RE = re.compile(r"^```(?:html)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.
 _VERBATIM_HEAD_RE = re.compile(r"^\s*<(?:pre|hr)\b", re.IGNORECASE)
 _TRANSLATE_CHUNK_CHARS = 3200
 _TRANSLATE_LOCK = threading.Lock()
-
-
-@dataclass
-class _InflightTranslation:
-    event: threading.Event = field(default_factory=threading.Event)
-    result: dict[str, Any] | None = None
-    error: BaseException | None = None
-
-
-_TRANSLATE_INFLIGHT: dict[tuple[Path, int], _InflightTranslation] = {}
+_TRANSLATE_INFLIGHT: dict[tuple[Path, int], Future[dict[str, Any]]] = {}
 
 
 def is_entry_translating(db: Database, entry_id: int) -> bool:
@@ -64,15 +54,6 @@ def _clean_translated_title(text: str) -> str:
     cleaned = re.sub(r"\s+", " ", (text or "").strip())
     cleaned = _strip_code_fence(cleaned)
     return cleaned.strip("\"'「」『』“”‘’ ").strip()
-
-
-def _is_truncation_error(exc: Exception) -> bool:
-    if isinstance(exc, LLMContextLengthError):
-        return True
-    if isinstance(exc, LLMError):
-        low = str(exc).lower()
-        return "finish_reason=length" in low or "truncated" in low or "截断" in str(exc)
-    return False
 
 
 def _is_verbatim_block(block: str) -> bool:
@@ -135,9 +116,7 @@ def _translate_html_blocks(
         )
         cleaned = _strip_code_fence(raw_out)
         return _restore_images(cleaned, img_map)
-    except Exception as exc:
-        if not _is_truncation_error(exc):
-            raise
+    except LLMLengthError:
         if len(blocks) > 1:
             mid = len(blocks) // 2
             left = _translate_html_blocks(
@@ -150,57 +129,47 @@ def _translate_html_blocks(
         plain = html_to_text(joined)
         if not plain:
             return joined
-        sub_chunks = split_into_chunks(plain, chunk_size=max(800, len(plain) // 2))
-        parts: list[str] = []
-        for idx, sub in enumerate(sub_chunks):
-            out, _ = llm.complete_text(
-                task_name="translate_content",
-                system_prompt=system_prompt,
-                user_prompt=_wrap_plain_paragraphs(sub),
-                prompt_version=prompt_version,
-                cache_hint=f"{cache_prefix}:p{idx}",
+        if len(plain) <= 800:
+            raise
+        parts = [
+            _translate_html_blocks(
+                llm, system_prompt, prompt_version, [_wrap_plain_paragraphs(sub)], f"{cache_prefix}:p{idx}"
             )
-            parts.append(_strip_code_fence(out))
+            for idx, sub in enumerate(split_into_chunks(plain, chunk_size=max(800, len(plain) // 2)))
+        ]
         return _restore_images("\n".join(parts), img_map)
 
 
 def translate_entry_full(
     db: Database,
-    _config: AppConfig,
+    config: AppConfig,
     llm: LLMClient,
     prompts: PromptLoader,
     entry_id: int,
 ) -> dict[str, Any]:
     key = (db.path.resolve(), entry_id)
-    owner = False
     with _TRANSLATE_LOCK:
         flight = _TRANSLATE_INFLIGHT.get(key)
+        owner = flight is None
         if flight is None:
-            flight = _InflightTranslation()
-            _TRANSLATE_INFLIGHT[key] = flight
-            owner = True
+            flight = _TRANSLATE_INFLIGHT[key] = Future()
     if not owner:
-        flight.event.wait()
-        if flight.error is not None:
-            raise flight.error
-        return dict(flight.result or {})
+        return flight.result().copy()
     try:
-        res = _translate_entry_full_impl(db, _config, llm, prompts, entry_id)
-        flight.result = res
-        return dict(res)
+        result = _translate_entry_full_impl(db, config, llm, prompts, entry_id)
+        flight.set_result(result)
+        return result.copy()
     except BaseException as exc:
-        flight.error = exc
+        flight.set_exception(exc)
         raise
     finally:
         with _TRANSLATE_LOCK:
-            if _TRANSLATE_INFLIGHT.get(key) is flight:
-                del _TRANSLATE_INFLIGHT[key]
-        flight.event.set()
+            del _TRANSLATE_INFLIGHT[key]
 
 
 def _translate_entry_full_impl(
     db: Database,
-    _config: AppConfig,
+    config: AppConfig,
     llm: LLMClient,
     prompts: PromptLoader,
     entry_id: int,
@@ -221,7 +190,10 @@ def _translate_entry_full_impl(
     if detect_language(raw_title, plain_text) == "zh":
         if entry["language"] != "zh":
             with db.transaction() as conn:
-                conn.execute("UPDATE entries SET language = 'zh' WHERE id = ?", (entry_id,))
+                conn.execute(
+                    "UPDATE entries SET language = 'zh', zh_full_translation = '' WHERE id = ? AND content_hash = ?",
+                    (entry_id, entry["content_hash"]),
+                )
         return {
             "entry_id": entry_id,
             "translation": safe_source,
@@ -242,7 +214,7 @@ def _translate_entry_full_impl(
             "cached": True,
         }
 
-    chunk_workers, _ = _config.llm.translate_concurrency()
+    chunk_workers, _ = config.llm.translate_concurrency()
     need_title = bool(
         raw_title
         and not is_simplified_chinese_text(raw_title, is_title=True)
@@ -258,18 +230,16 @@ def _translate_entry_full_impl(
     batches: list[tuple[int, int, list[str]]] = []
     batch: list[str] = []
     batch_len = 0
-    batch_idx = 0
 
     def _flush_batch() -> None:
-        nonlocal batch, batch_len, batch_idx
+        nonlocal batch, batch_len
         if not batch:
             return
         slot_idx = len(slots)
         slots.append("")
-        batches.append((slot_idx, batch_idx, list(batch)))
+        batches.append((slot_idx, len(batches), batch))
         batch = []
         batch_len = 0
-        batch_idx += 1
 
     for block in blocks:
         if _is_verbatim_block(block):
@@ -325,30 +295,27 @@ def _translate_entry_full_impl(
 
     full_html = sanitize_html("\n".join(p for p in slots if p.strip()), base_url=entry_url)
     with db.transaction() as conn:
-        conn.execute(
+        updated = conn.execute(
             """
-            UPDATE entries
-            SET zh_full_translation = ?,
-                zh_title = ?
-            WHERE id = ?
+            UPDATE entries SET zh_full_translation = ?,
+                zh_title = CASE WHEN zh_title = ? THEN ? ELSE zh_title END
+            WHERE id = ? AND content_hash = ? AND raw_content_html = ?
+            RETURNING zh_title
             """,
-            (full_html, final_zh_title, entry_id),
-        )
-        db.index_entry(
-            conn,
-            entry_id,
-            raw_title=entry["raw_title"],
-            zh_title=final_zh_title,
-            plain_text=entry["plain_text"],
-            feed_title=entry["feed_title"],
-            author=entry["author"],
-        )
+            (
+                full_html, entry["zh_title"], final_zh_title, entry_id,
+                entry["content_hash"], entry["raw_content_html"],
+            ),
+        ).fetchone()
+        if updated is None:
+            raise LLMError("文章已更新，请重新翻译")
+        db.index_entry(conn, entry_id)
 
     return {
         "entry_id": entry_id,
         "translation": full_html,
         "safe_translation_html": full_html,
-        "zh_title": final_zh_title,
+        "zh_title": updated["zh_title"],
         "source": "llm",
         "cached": False,
     }

@@ -257,7 +257,7 @@ def _parse_json_feed(raw_bytes: bytes, *, feed_url: str, now_dt: datetime) -> Pa
         raw_tags = item.get("tags")
         tags = [str(t).strip() for t in raw_tags if str(t).strip()] if isinstance(raw_tags, list) else []
         raw_id = str(item.get("id") or "")
-        uid = _compute_entry_uid(raw_id, canonical, title, pub_iso, content_html)
+        uid = _compute_entry_uid(raw_id, canonical, title, "" if date_missing else pub_iso, content_html)
 
         if not title and not content_html and not item_url:
             continue
@@ -316,7 +316,7 @@ def parse_feed_bytes(
     feed_info = parsed.get("feed") or {}
     raw_entries = parsed.get("entries") or []
 
-    if parsed.get("bozo") and not raw_entries and not feed_info.get("title"):
+    if not parsed.get("version", "").startswith(("rss", "atom")) or (parsed.get("bozo") and not raw_entries):
         raise FeedFetchError("无法解析该订阅源，请确认链接为有效的 RSS / Atom / JSON Feed")
 
     feed_title = str(feed_info.get("title") or "").strip()
@@ -358,7 +358,7 @@ def parse_feed_bytes(
                     tags.append(term)
 
         raw_id = str(item.get("id") or item.get("guid") or "")
-        uid = _compute_entry_uid(raw_id, canonical, title, pub_iso, content_html)
+        uid = _compute_entry_uid(raw_id, canonical, title, "" if date_missing else pub_iso, content_html)
 
         if not title and not content_html and not item_url:
             continue

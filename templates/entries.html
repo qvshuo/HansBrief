@@ -6,9 +6,9 @@
       <h1 class="hb-h1">文章</h1>
       <div class="hb-meta">
         <span>共 {{ total }} 篇</span>
-        {% if has_editions %}<span class="hb-dot">自上次生成日报后新增 {{ inbox_count }} 篇</span>{% endif %}
+        <span class="hb-dot">待编 {{ inbox_count }} 篇</span>
         {% if active_feed %}
-        <span class="hb-dot">{{ active_feed.title or active_feed.feed_url }}</span>
+        <span class="hb-dot hb-break">{{ active_feed.title or active_feed.feed_url }}</span>
         <span class="hb-dot"><a href="/entries" class="hb-source-link">查看全部</a></span>
         {% endif %}
       </div>
@@ -22,13 +22,10 @@
       <div class="hb-meta">
         <span><a href="/entries?feed_id={{ e.feed_id }}" class="hb-source-link">{{ e.feed_title or "RSS" }}</a></span>
         <span class="hb-dot">{{ e.published_at | local_dt }}</span>
-        {% if e.briefed_edition_id and e.edition_no %}
-        <span class="hb-dot"><a href="/editions/{{ e.briefed_edition_id }}" class="hb-source-link">第 {{ e.edition_no }} 期日报</a></span>
-        {% endif %}
       </div>
       <h2 class="hb-list-title"><a href="/entries/{{ e.id }}">{{ e.zh_title or e.raw_title }}</a></h2>
       {% if e.excerpt %}<p class="hb-excerpt">{{ e.excerpt }}</p>{% endif %}
-      {% if e.url %}<a href="{{ e.url }}" target="_blank" rel="noopener noreferrer" class="hb-muted hb-small hb-source-link">原网页 ↗</a>{% endif %}
+      {% if e.url %}<a href="{{ e.url }}" target="_blank" rel="noopener noreferrer" class="hb-muted hb-small hb-source-link">阅读原文 ↗</a>{% endif %}
     </article>
     {% endfor %}
   </div>

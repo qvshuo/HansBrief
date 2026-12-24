@@ -2,23 +2,28 @@ from __future__ import annotations
 
 import logging
 import re
+import sqlite3
+import threading
+from collections import Counter
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from typing import Any, Literal
+from itertools import batched
+from math import ceil
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from hansbrief.config import (
-    EDITION_MAX_ITEMS,
-    EDITION_MAX_POOL,
+    EDITION_DEEP_LIMIT,
+    EDITION_SELECT_BATCH,
+    EDITION_WRITE_BATCH,
     EDITION_MEMORY_COUNT,
     AppConfig,
     get_zoneinfo,
 )
 from hansbrief.db import Database, json_dumps, json_loads
-from hansbrief.fulltext import refresh_entry_fulltext
-from hansbrief.llm import LLMClient, LLMContextLengthError, LLMError
+from hansbrief.fulltext import refresh_fulltexts
+from hansbrief.llm import LLMClient, LLMContextLengthError, LLMError, LLMLengthError
 from hansbrief.prompts import PromptLoader
 from hansbrief.text_utils import format_local_date, format_local_dt, prepare_analysis_text
 
@@ -30,46 +35,93 @@ ProgressCallback = Callable[[ProgressStep, str], None]
 
 class PlannedStory(BaseModel):
     theme: str
-    depth: Literal["deep", "standard", "pulse"] = "standard"
-    entry_ids: list[int] = Field(default_factory=list)
+    priority: int = Field(default=0, ge=0, le=100)
+    depth: Literal["deep", "pulse"] = "pulse"
+    entry_ids: list[int] = Field(min_length=1)
     prior_edition_id: int | None = None
     working_angle: str = ""
 
 
+class Exclusion(BaseModel):
+    entry_id: int
+    reason: Literal["rule", "ad", "repeat"]
+
+
 class EditorialPlanOutput(BaseModel):
-    stories: list[PlannedStory] = Field(default_factory=list)
+    stories: list[PlannedStory]
+    excluded: list[Exclusion] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_sources(self, info: ValidationInfo) -> Self:
+        ids = [eid for story in self.stories for eid in story.entry_ids]
+        ids.extend(item.entry_id for item in self.excluded)
+        if len(set(ids)) != len(ids):
+            raise ValueError("同一来源被重复分配")
+        if info.context:
+            if not set(ids) <= info.context["allowed_ids"]:
+                raise ValueError("选题引用了未知文章")
+            if any(item.reason not in info.context["reasons"] for item in self.excluded):
+                raise ValueError("排除原因无效")
+        return self
 
 
-_DEPTH_RANK = {"deep": 2, "standard": 1, "pulse": 0}
+_RE_MULTI_WS = re.compile(r"\s+")
+_RE_LEAKED_INTERNAL_ID = re.compile(
+    r"(?:\[\s*(?:entry_id\s*=\s*\d+|#\d+)\s*\]|"
+    r"\(\s*(?:entry_id\s*=\s*\d+|entry\s+#?\d+|#\d+)\s*\)|"
+    r"（\s*(?:entry_id\s*=\s*\d+|entry\s+#?\d+|条目\s*#?\d+|#\d+)\s*）|"
+    r"\[?\b(?:entry|edition|prior_edition)_id\s*(?:[:=]\s*)?\d+\b\]?|"
+    r"\bentry\s+#?\d+\b)",
+    re.IGNORECASE,
+)
+
+
+def _strip_internal_ids(text: str | None) -> str:
+    cleaned = _RE_LEAKED_INTERNAL_ID.sub("", text or "")
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    return cleaned.strip()
+
+
+EditorialText = Annotated[str, AfterValidator(_strip_internal_ids)]
 
 
 class FactClaim(BaseModel):
-    claim: str
-    source: str = ""
+    claim: EditorialText
+    source: EditorialText = ""
 
 
 class EditionItemOutput(BaseModel):
-    depth: Literal["deep", "standard", "pulse"] = "standard"
-    title: str
-    summary: str = ""
-    delta_note: str = ""
+    title: EditorialText
+    summary: EditorialText
+    delta_note: EditorialText = ""
     prior_edition_id: int | None = None
     signal_score: int = Field(default=60, ge=0, le=100)
     confidence_score: int = Field(default=70, ge=0, le=100)
     facts: list[FactClaim] = Field(default_factory=list)
-    divergence: str = ""
-    entry_ids: list[int] = Field(default_factory=list)
+    divergence: EditorialText = ""
+    entry_ids: list[int] = Field(min_length=1)
 
 
 class EditionGroupOutput(BaseModel):
-    theme: str
-    items: list[EditionItemOutput] = Field(default_factory=list)
+    theme: EditorialText
+    items: list[EditionItemOutput] = Field(min_length=1)
 
 
 class EditionOutput(BaseModel):
-    title: str = ""
-    lead: str = ""
-    groups: list[EditionGroupOutput] = Field(default_factory=list)
+    title: EditorialText = ""
+    lead: EditorialText = ""
+    groups: list[EditionGroupOutput] = Field(min_length=1)
+
+    @field_validator("groups")
+    @classmethod
+    def _check_sources(cls, groups: list[EditionGroupOutput], info: ValidationInfo) -> list[EditionGroupOutput]:
+        items = [item for group in groups for item in group.items]
+        sources = [tuple(sorted(item.entry_ids)) for item in items]
+        if info.context and sorted(sources) != info.context["stories"]:
+            raise ValueError("日报引用与选题不一致")
+        if any(not item.summary for item in items):
+            raise ValueError("报道缺少摘要")
+        return groups
 
 
 _RE_READABLE_CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
@@ -141,196 +193,84 @@ def _load_reader_memory(db: Database, limit_editions: int) -> list[dict[str, Any
     return memory
 
 
-def _retire_entries(db: Database, entry_ids: list[int]) -> None:
+def _retire_entries(conn: sqlite3.Connection, entry_ids: list[int]) -> None:
     if not entry_ids:
         return
     placeholders = ",".join("?" for _ in entry_ids)
-    with db.transaction() as conn:
-        conn.execute(
-            f"UPDATE entries SET status = 'archived' WHERE id IN ({placeholders})",
-            tuple(entry_ids),
-        )
+    cursor = conn.execute(
+        f"UPDATE entries SET status = 'archived' WHERE status = 'inbox' AND id IN ({placeholders})",
+        entry_ids,
+    )
+    if cursor.rowcount != len(entry_ids):
+        raise LLMError("候选文章已变更，请重新生成日报")
 
 
 def _format_memory_text(memory: list[dict[str, Any]], tz: Any) -> str:
     if not memory:
         return "（尚无往期日报）"
     lines: list[str] = []
+    budget = 12000
     for ed in memory:
         ed_date = format_local_date(ed["created_at"], tz, with_weekday=False)
         lines.append(
             f"[edition_id={ed['edition_id']}] 第 {ed['edition_no']} 期（{ed_date}）："
         )
         for it in ed["items"]:
-            lines.append(f"  - {it['title']}：{it['summary']}")
+            line = f"  - {it['title']}：{it['summary']}"
+            budget -= len(line)
+            if budget < 0:
+                return "\n".join(lines)
+            lines.append(line)
     return "\n".join(lines)
 
 
-_RE_MULTI_WS = re.compile(r"\s+")
-_RE_SHINGLE_STRIP = re.compile(r"[\s\W_]+", re.UNICODE)
-_RE_LEAKED_INTERNAL_ID = re.compile(
-    r"(?:\[\s*(?:entry_id\s*=\s*\d+|#\d+)\s*\]|"
-    r"\(\s*(?:entry_id\s*=\s*\d+|entry\s+#?\d+|#\d+)\s*\)|"
-    r"（\s*(?:entry_id\s*=\s*\d+|entry\s+#?\d+|条目\s*#?\d+|#\d+)\s*）|"
-    r"\bentry_id\s*[:=]\s*\d+\b|"
-    r"\bentry\s+#?\d+\b)",
-    re.IGNORECASE,
-)
-
-
-def _strip_internal_ids(text: str | None) -> str:
-    cleaned = _RE_LEAKED_INTERNAL_ID.sub("", text or "")
-    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
-    return cleaned.strip()
-
-
-def _text_shingles(row: dict[str, Any], k: int = 3) -> set[str]:
-    raw = f"{row.get('raw_title') or ''} {(row.get('plain_text') or '')[:300]}".lower()
-    compact = _RE_SHINGLE_STRIP.sub("", raw)
-    if len(compact) < k:
-        return set()
-    return {compact[i : i + k] for i in range(len(compact) - k + 1)}
-
-
-def _dedup_near_duplicates(
-    rows: list[dict[str, Any]], *, threshold: float = 0.72, min_shingles: int = 20
-) -> tuple[list[dict[str, Any]], list[int]]:
-    kept: list[tuple[dict[str, Any], set[str]]] = []
-    suppressed: list[int] = []
-    for row in rows:
-        shingles = _text_shingles(row)
-        dup_idx = -1
-        if len(shingles) >= min_shingles:
-            for idx, (_, existing_sh) in enumerate(kept):
-                if len(existing_sh) < min_shingles:
-                    continue
-                inter = len(shingles & existing_sh)
-                if inter == 0:
-                    continue
-                union = len(shingles) + len(existing_sh) - inter
-                if inter / union >= threshold:
-                    dup_idx = idx
-                    break
-        if dup_idx < 0:
-            kept.append((row, shingles))
-            continue
-        existing_row, _ = kept[dup_idx]
-        cur_len = len((row.get("plain_text") or "").strip())
-        ex_len = len((existing_row.get("plain_text") or "").strip())
-        if cur_len > ex_len:
-            suppressed.append(int(existing_row["id"]))
-            kept[dup_idx] = (row, shingles)
-        else:
-            suppressed.append(int(row["id"]))
-    return [r for r, _ in kept], suppressed
-
-
-def _interleave_by_feed(rows: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
-    buckets: dict[int, list[dict[str, Any]]] = {}
-    for row in rows:
-        fid = int(row["feed_id"]) if row.get("feed_id") is not None else -1
-        buckets.setdefault(fid, []).append(row)
-
-    feed_order = sorted(
-        buckets.keys(),
-        key=lambda fid: (
-            buckets[fid][0].get("published_at") or "",
-            int(buckets[fid][0]["id"]),
-        ),
-        reverse=True,
-    )
-
-    selected: list[dict[str, Any]] = []
-    round_idx = 0
-    while len(selected) < limit:
-        added_this_round = False
-        for fid in feed_order:
-            bucket = buckets[fid]
-            if round_idx < len(bucket):
-                selected.append(bucket[round_idx])
-                added_this_round = True
-                if len(selected) >= limit:
-                    break
-        if not added_this_round:
-            break
-        round_idx += 1
-    return selected
-
-
-def _load_stratified_pool(db: Database, limit: int) -> tuple[list[dict[str, Any]], list[int]]:
-    fetch_cap = max(limit * 6, 400)
+def _load_inbox(db: Database) -> list[dict[str, Any]]:
     with db.read() as conn:
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT e.id, e.feed_id, e.feed_title, e.url, e.raw_title, e.zh_title,
-                       e.plain_text, e.fulltext_status, e.published_at,
-                       COALESCE(f.fetch_fulltext, 0) AS feed_fetch_fulltext
-                FROM entries e
-                LEFT JOIN feeds f ON f.feed_id = e.feed_id
-                WHERE e.status = 'inbox'
-                ORDER BY e.published_at DESC, e.id DESC
-                LIMIT ?
-                """,
-                (fetch_cap,),
-            ).fetchall()
-        ]
-    deduped, suppressed_ids = _dedup_near_duplicates(rows)
-    return _interleave_by_feed(deduped, limit), suppressed_ids
+        return [dict(row) for row in conn.execute(
+            """
+            SELECT e.id, e.feed_id, e.feed_title, e.url, e.raw_title, e.zh_title,
+                   substr(e.plain_text, 1, 420) AS snippet, length(e.plain_text) AS chars,
+                   e.fulltext_status, e.published_at, f.fetch_fulltext
+            FROM entries e JOIN feeds f ON f.feed_id = e.feed_id
+            WHERE e.status = 'inbox'
+            ORDER BY row_number() OVER (
+                PARTITION BY e.feed_id ORDER BY e.published_at DESC, e.id DESC
+            ), e.published_at DESC, e.id DESC
+            """
+        )]
 
 
-def _complete_adaptive(
-    llm: LLMClient,
-    *,
-    task_name: str,
-    system_prompt: str,
-    prompt_version: str,
-    schema_cls: type[BaseModel],
-    limits: tuple[int | None, ...],
-    build_prompt: Callable[[int | None], str],
-    cache_hint: str,
-) -> Any:
-    for idx, lim in enumerate(limits):
-        try:
-            out, _ = llm.complete_json(
-                task_name=task_name,
-                system_prompt=system_prompt,
-                user_prompt=build_prompt(lim),
-                prompt_version=prompt_version,
-                schema_cls=schema_cls,
-                cache_hint=f"{cache_hint}:lim={lim}",
-                on_progress=None,
-            )
-            return out
-        except LLMContextLengthError:
-            if idx >= len(limits) - 1:
-                raise
-            logger.warning("%s exceeded context window at limit=%s, shrinking", task_name, lim)
-    raise LLMError("内容过长，超出模型上下文限制")
+def _complete_batch[T, R](
+    batch: tuple[T, ...], complete: Callable[[tuple[T, ...], int], R], cap: int,
+) -> list[R]:
+    try:
+        return [complete(batch, cap)]
+    except LLMLengthError as exc:
+        if len(batch) > 1:
+            mid = len(batch) // 2
+            return _complete_batch(batch[:mid], complete, cap) + _complete_batch(batch[mid:], complete, cap)
+        if isinstance(exc, LLMContextLengthError) and cap > 120:
+            return _complete_batch(batch, complete, cap // 2)
+        raise
 
 
 def _format_select_prompt(
     excludes_str: str,
     memory_text: str,
-    max_items: int,
-    pool_rows: list[dict[str, Any]],
-    slimit: int | None,
+    pool_rows: tuple[dict[str, Any], ...],
+    cap: int,
     tz: Any,
 ) -> str:
-    cap = slimit or 420
     lines: list[str] = []
     for row in pool_rows:
-        plain = (row["plain_text"] or "").strip()
-        snippet = _RE_MULTI_WS.sub(" ", plain)[:cap]
+        snippet = _RE_MULTI_WS.sub(" ", row["snippet"]).strip()[:cap]
         meta = [f"#{int(row['id'])}", row["feed_title"] or "RSS"]
         meta.append(format_local_dt(row["published_at"], tz))
-        meta.append(f"{len(plain)}字")
+        meta.append(f"{row['chars']}字")
         title = (row["raw_title"] or "").strip()
         lines.append(f"[{' | '.join(meta)}] {title}\n{snippet}")
     return (
         f"过滤规则：{excludes_str}\n"
-        f"本期条目上限：{max_items}\n\n"
         f"读者已知记忆（往期日报）：\n{memory_text}\n\n"
         f"待编未汇报文章池（共 {len(pool_rows)} 篇）：\n" + "\n\n".join(lines)
     )
@@ -338,27 +278,30 @@ def _format_select_prompt(
 
 def _format_write_prompt(
     ref_memory_text: str,
-    stories_data: list[dict[str, Any]],
-    cap: int | None,
+    stories: tuple[PlannedStory, ...],
+    pool_by_id: dict[int, dict[str, Any]],
+    bodies: dict[int, str],
+    cap: int,
     tz: Any,
 ) -> str:
     blocks: list[str] = []
-    for idx, st in enumerate(stories_data, 1):
-        hdr = f"=== 选题 {idx} [theme={st['theme']} | depth={st['depth']}"
-        if st["prior_edition_id"] is not None:
-            hdr += f" | prior_edition_id={st['prior_edition_id']}"
-        if st["working_angle"]:
-            hdr += f" | angle={st['working_angle']}"
+    for idx, st in enumerate(stories, 1):
+        hdr = f"=== 选题 {idx} [theme={st.theme} | depth={st.depth}"
+        if st.prior_edition_id is not None:
+            hdr += f" | prior_edition_id={st.prior_edition_id}"
+        if st.working_angle:
+            hdr += f" | angle={st.working_angle}"
         hdr += "] ==="
         art_blocks = []
-        for art in st["articles"]:
-            body = art["body"]
-            truncated = False
-            if cap is not None and len(body) > cap:
-                body, truncated = prepare_analysis_text(body, cap)
+        for eid in st.entry_ids:
+            row = pool_by_id[eid]
+            limit = cap if st.depth == "deep" else min(cap, 1500)
+            body, truncated = prepare_analysis_text(bodies[eid], limit)
+            published = format_local_dt(row["published_at"], tz)
             flag = " | 节选" if truncated else ""
             art_blocks.append(
-                f"--- 文章 [entry_id={art['entry_id']} | {art['feed']} | {format_local_dt(art['published_at'], tz)}{flag}] {art['title']} ---\n{body}"
+                f"--- 文章 [entry_id={eid} | {row['feed_title'] or 'RSS'} | {published}{flag}] "
+                f"{row['raw_title'].strip()} ---\n{body}"
             )
         blocks.append(hdr + "\n" + "\n\n".join(art_blocks))
     return (
@@ -375,197 +318,132 @@ def generate_edition(
     *,
     now: datetime | None = None,
     fulltext_transport: Any = None,
+    stop_event: threading.Event | None = None,
     on_progress: ProgressCallback | None = None,
-    max_pool: int = EDITION_MAX_POOL,
-    max_items: int = EDITION_MAX_ITEMS,
+    select_batch_size: int = EDITION_SELECT_BATCH,
+    write_batch_size: int = EDITION_WRITE_BATCH,
     memory_editions: int = EDITION_MEMORY_COUNT,
 ) -> dict[str, Any]:
     now_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    now_iso = now_dt.isoformat(timespec="seconds")
     tz = get_zoneinfo(config.edition.timezone)
-    local_date_str = now_dt.astimezone(tz).date().isoformat()
-
-    pool_rows, suppressed_dup_ids = _load_stratified_pool(db, max_pool)
-
-    if not pool_rows:
-        _retire_entries(db, suppressed_dup_ids)
+    rows = _load_inbox(db)
+    if not rows:
         return {"status": "empty", "pool_count": 0, "edition": None}
 
-    pool_by_id = {int(r["id"]): r for r in pool_rows}
-    pool_ids = list(pool_by_id.keys())
+    pool = {row["id"]: row for row in rows}
     memory = _load_reader_memory(db, memory_editions)
-    memory_by_id = {int(m["edition_id"]): m for m in memory}
+    memory_by_id = {m["edition_id"]: m for m in memory}
     memory_text = _format_memory_text(memory, tz)
-    excludes_str = "、".join(config.editorial.excludes) or "无"
-    cache_hint = f"pool:{','.join(str(i) for i in sorted(pool_ids))}:mem:{memory[0]['edition_id'] if memory else 0}"
+    excludes = "、".join(config.editorial.excludes) or "无"
+    reasons = {"ad"}
+    if config.editorial.excludes:
+        reasons.add("rule")
+    if memory:
+        reasons.add("repeat")
 
-    if on_progress:
-        on_progress("select", "精选内容…")
     select_prompt = prompts.get("editorial_select")
-    plan = _complete_adaptive(
-        llm,
-        task_name="editorial_select",
-        system_prompt=select_prompt.content,
-        prompt_version=select_prompt.version,
-        schema_cls=EditorialPlanOutput,
-        limits=(420, 220, 120, 60),
-        build_prompt=lambda lim: _format_select_prompt(
-            excludes_str, memory_text, max_items, pool_rows, lim, tz
-        ),
-        cache_hint=cache_hint,
-    )
 
-    used_entry_ids: set[int] = set()
-    valid_stories: list[PlannedStory] = []
-    fulltext_targets: set[int] = set()
-    deep_count = 0
-
-    for st in plan.stories:
-        clean_ids: list[int] = []
-        for eid in st.entry_ids:
-            if eid in pool_by_id and eid not in used_entry_ids:
-                used_entry_ids.add(eid)
-                clean_ids.append(eid)
-        if not clean_ids:
-            continue
-        depth = st.depth
-        if depth == "deep":
-            if deep_count >= 4:
-                depth = "standard"
-            else:
-                deep_count += 1
-        prior_id = st.prior_edition_id if st.prior_edition_id in memory_by_id else None
-        for eid in clean_ids:
-            row = pool_by_id[eid]
-            if (
-                bool(row.get("feed_fetch_fulltext"))
-                and (row["fulltext_status"] or "none") == "none"
-                and (row["url"] or "").strip()
-            ):
-                fulltext_targets.add(eid)
-        valid_stories.append(
-            PlannedStory(
-                theme=(st.theme or "本期动态").strip()[:16] or "本期动态",
-                depth=depth,
-                entry_ids=clean_ids,
-                prior_edition_id=prior_id,
-                working_angle=(st.working_angle or "").strip(),
-            )
+    def select(batch: tuple[dict[str, Any], ...], cap: int) -> EditorialPlanOutput:
+        plan, _ = llm.complete_json(
+            task_name="editorial_select",
+            system_prompt=select_prompt.content,
+            prompt_version=select_prompt.version,
+            schema_cls=EditorialPlanOutput,
+            user_prompt=_format_select_prompt(excludes, memory_text, batch, cap, tz),
+            context={"allowed_ids": {r["id"] for r in batch}, "reasons": reasons},
         )
-        if len(valid_stories) >= max_items:
-            break
+        return plan
 
-    if not valid_stories:
-        _retire_entries(db, pool_ids + suppressed_dup_ids)
-        return {"status": "no_signal", "pool_count": len(pool_rows), "edition": None}
+    stories: list[PlannedStory] = []
+    excluded: list[Exclusion] = []
+    for index, batch in enumerate(batched(rows, select_batch_size), 1):
+        if on_progress:
+            on_progress("select", f"整理稿件（{index}/{ceil(len(rows) / select_batch_size)}）…")
+        for plan in _complete_batch(batch, select, 420):
+            stories.extend(plan.stories)
+            excluded.extend(plan.excluded)
 
+    archived_ids = [item.entry_id for item in excluded]
+    accounted = {eid for story in stories for eid in story.entry_ids}.union(archived_ids)
+    for eid in pool:
+        if eid not in accounted:
+            stories.append(PlannedStory(theme="简讯", entry_ids=[eid]))
+    logger.info(
+        "日报整理：收到 %d 篇，补入简讯 %d 篇，排除 %s",
+        len(rows), len(pool) - len(accounted), dict(Counter(item.reason for item in excluded)),
+    )
+    if not stories:
+        with db.transaction() as conn:
+            _retire_entries(conn, archived_ids)
+        return {"status": "no_signal", "pool_count": len(rows), "edition": None}
+
+    stories.sort(key=lambda story: (story.depth == "deep", story.priority), reverse=True)
+    for index, story in enumerate(stories):
+        if index >= EDITION_DEEP_LIMIT:
+            story.depth = "pulse"
+        if story.prior_edition_id not in memory_by_id:
+            story.prior_edition_id = None
+    planned_depth = {eid: story.depth for story in stories for eid in story.entry_ids}
+    fulltext_targets = [
+        eid for eid in planned_depth if pool[eid]["fetch_fulltext"]
+        and pool[eid]["fulltext_status"] == "none" and pool[eid]["url"]
+    ]
     if fulltext_targets:
         if on_progress:
             on_progress("write", "补充全文…")
-        ft_workers = max(1, min(4, len(fulltext_targets)))
-        with ThreadPoolExecutor(max_workers=ft_workers) as pool:
-            futs = [
-                pool.submit(
-                    refresh_entry_fulltext,
-                    db,
-                    eid,
-                    transport=fulltext_transport,
-                )
-                for eid in sorted(fulltext_targets)
-            ]
-            for fut in as_completed(futs):
-                try:
-                    fut.result()
-                except Exception as exc:
-                    logger.debug("Lazy fulltext fetch failed: %s", exc)
+        refresh_fulltexts(db, fulltext_targets, transport=fulltext_transport, stop_event=stop_event)
 
-        placeholders = ",".join("?" for _ in fulltext_targets)
-        with db.read() as conn:
-            refreshed = conn.execute(
-                f"""
-                SELECT id, feed_id, feed_title, url, raw_title, zh_title,
-                       plain_text, fulltext_status, published_at
-                FROM entries WHERE id IN ({placeholders})
-                """,
-                tuple(fulltext_targets),
-            ).fetchall()
-        for r in refreshed:
-            pool_by_id[int(r["id"])] = dict(r)
-
-    if on_progress:
-        on_progress("write", "撰写日报…")
-    referenced_mem_ids = sorted(
-        {st.prior_edition_id for st in valid_stories if st.prior_edition_id is not None}
-    )
-    ref_memory_text = _format_memory_text([memory_by_id[mid] for mid in referenced_mem_ids], tz)
-
-    stories_data: list[dict[str, Any]] = []
-    for st in valid_stories:
-        articles = []
-        for eid in st.entry_ids:
-            row = pool_by_id[eid]
-            body = (row["plain_text"] or "").strip()
-            articles.append(
-                {
-                    "entry_id": eid,
-                    "feed": row["feed_title"] or "RSS",
-                    "published_at": row["published_at"],
-                    "title": (row["raw_title"] or "").strip(),
-                    "body": body,
-                }
-            )
-        stories_data.append(
-            {
-                "theme": st.theme,
-                "depth": st.depth,
-                "prior_edition_id": st.prior_edition_id,
-                "working_angle": st.working_angle,
-                "articles": articles,
-            }
-        )
-
-    planned_depth_by_eid: dict[int, Literal["deep", "standard", "pulse"]] = {
-        eid: st.depth for st in valid_stories for eid in st.entry_ids
-    }
     write_prompt = prompts.get("editorial_write")
-    written = _complete_adaptive(
-        llm,
-        task_name="editorial_write",
-        system_prompt=write_prompt.content,
-        prompt_version=write_prompt.version,
-        schema_cls=EditionOutput,
-        limits=(None, 6000, 3000, 1500, 800),
-        build_prompt=lambda cap: _format_write_prompt(
-            ref_memory_text, stories_data, cap, tz
-        ),
-        cache_hint=f"write:{cache_hint}:sel={','.join(str(i) for i in sorted(used_entry_ids))}",
+
+    def write(batch: tuple[PlannedStory, ...], cap: int) -> EditionOutput:
+        ids = [eid for story in batch for eid in story.entry_ids]
+        placeholders = ",".join("?" for _ in ids)
+        with db.read() as conn:
+            bodies = dict(conn.execute(f"SELECT id, plain_text FROM entries WHERE id IN ({placeholders})", ids))
+        if len(bodies) != len(ids):
+            raise LLMError("候选文章已变更，请重新生成日报")
+        references = {story.prior_edition_id for story in batch if story.prior_edition_id}
+        ref_text = _format_memory_text([memory_by_id[mid] for mid in sorted(references)], tz)
+        draft, _ = llm.complete_json(
+            task_name="editorial_write",
+            system_prompt=write_prompt.content,
+            prompt_version=write_prompt.version,
+            schema_cls=EditionOutput,
+            user_prompt=_format_write_prompt(ref_text, batch, pool, bodies, cap, tz),
+            context={"stories": sorted(tuple(sorted(st.entry_ids)) for st in batch)},
+        )
+        return draft
+
+    drafts = []
+    for index, batch in enumerate(batched(stories, write_batch_size), 1):
+        if on_progress:
+            on_progress("write", f"撰写日报（{index}/{ceil(len(stories) / write_batch_size)}）…")
+        drafts.extend(_complete_batch(batch, write, 6000))
+
+    groups = _hydrate_and_rank(drafts, pool, planned_depth, memory_by_id)
+    return _commit_edition(
+        db, drafts[0], groups,
+        selected_entry_ids=set(planned_depth),
+        archived_ids=archived_ids,
+        pool_count=len(rows),
+        now_iso=now_dt.isoformat(timespec="seconds"),
+        local_date_str=now_dt.astimezone(tz).date().isoformat(),
     )
 
-    selected_entry_ids: set[int] = set()
-    used_pass2_ids: set[int] = set()
-    hydrated_groups: list[dict[str, Any]] = []
-    all_items_flat: list[dict[str, Any]] = []
-    single_zh_titles: dict[int, str] = {}
 
-    for grp in written.groups:
-        theme = _strip_internal_ids(grp.theme or "本期动态") or "本期动态"
-        hydrated_items: list[dict[str, Any]] = []
+def _hydrate_and_rank(
+    drafts: list[EditionOutput], pool_by_id: dict[int, dict[str, Any]],
+    planned_depth: dict[int, str], memory_by_id: dict[int, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    by_theme: dict[str, list[dict[str, Any]]] = {}
+
+    for grp in (group for draft in drafts for group in draft.groups):
+        theme = grp.theme or "本期动态"
         for it in grp.items:
-            sources: list[dict[str, Any]] = []
-            seen_urls: set[str] = set()
-            valid_eids: list[int] = []
+            sources = []
             for eid in it.entry_ids:
-                if eid not in pool_by_id or eid in used_pass2_ids:
-                    continue
-                used_pass2_ids.add(eid)
-                valid_eids.append(eid)
-                selected_entry_ids.add(eid)
                 src_row = pool_by_id[eid]
-                url = (src_row["url"] or "").strip()
-                if url and url in seen_urls:
-                    continue
-                if url:
-                    seen_urls.add(url)
+                url = src_row["url"]
                 sources.append(
                     {
                         "entry_id": eid,
@@ -576,130 +454,60 @@ def generate_edition(
                         "published_at": src_row["published_at"],
                     }
                 )
-            if not sources:
-                continue
             sources.sort(key=lambda s: s.get("published_at") or "", reverse=True)
-            feed_titles: list[str] = []
-            seen_feeds: set[str] = set()
-            for s in sources:
-                ft = (s.get("feed_title") or "RSS").strip() or "RSS"
-                if ft not in seen_feeds:
-                    seen_feeds.add(ft)
-                    feed_titles.append(ft)
-
-            item_title = _strip_internal_ids(it.title) or sources[0]["title"]
-            if len(valid_eids) == 1 and item_title:
-                single_zh_titles[valid_eids[0]] = item_title
-
-            signal_score = max(0, min(100, int(it.signal_score)))
-            confidence_score = max(0, min(100, int(it.confidence_score)))
-            planned_ranks = [
-                _DEPTH_RANK[planned_depth_by_eid[eid]]
-                for eid in valid_eids
-                if eid in planned_depth_by_eid
-            ]
-            depth = it.depth
-            if planned_ranks and _DEPTH_RANK.get(depth, 1) > max(planned_ranks):
-                max_rank = max(planned_ranks)
-                depth = "deep" if max_rank == 2 else ("standard" if max_rank == 1 else "pulse")
-            if depth == "deep" and (confidence_score < 50 or signal_score < 45):
-                depth = "standard"
-
+            feed_titles = list({src["feed_id"]: src["feed_title"] for src in sources}.values())
+            item_title = it.title or sources[0]["title"]
+            depth = planned_depth[it.entry_ids[0]]
             prior_id = it.prior_edition_id if it.prior_edition_id in memory_by_id else None
             prior_no = memory_by_id[prior_id]["edition_no"] if prior_id is not None else None
-            facts = [
-                {"claim": _strip_internal_ids(f.claim), "source": _strip_internal_ids(f.source)}
-                for f in it.facts
-                if _strip_internal_ids(f.claim)
-            ]
-            divergence = _strip_internal_ids(it.divergence)
-            if len(sources) < 2 and prior_id is None:
+            facts = [fact.model_dump() for fact in it.facts if fact.claim]
+            divergence = it.divergence
+            if depth == "pulse" or (len(sources) < 2 and prior_id is None):
                 divergence = ""
             item_dict = {
                 "primary_entry_id": sources[0]["entry_id"],
                 "depth": depth,
                 "title": item_title,
-                "summary": _strip_internal_ids(it.summary),
-                "delta_note": _strip_internal_ids(it.delta_note),
+                "summary": it.summary,
+                "delta_note": it.delta_note if depth == "deep" else "",
                 "prior_edition_id": prior_id,
                 "prior_edition_no": prior_no,
-                "signal_score": signal_score,
-                "confidence_score": confidence_score,
-                "facts": facts,
+                "signal_score": it.signal_score,
+                "confidence_score": it.confidence_score,
+                "facts": facts if depth == "deep" else [],
                 "divergence": divergence,
                 "feed_titles": feed_titles,
                 "distinct_feed_count": len(feed_titles),
                 "article_count": len(sources),
                 "sources": sources,
             }
-            hydrated_items.append(item_dict)
-            all_items_flat.append(item_dict)
+            by_theme.setdefault(theme, []).append(item_dict)
 
-        if hydrated_items:
-            hydrated_groups.append({"theme": theme, "items": hydrated_items})
+    def rank(item: dict[str, Any]) -> tuple[bool, int, int, int]:
+        return (item["depth"] == "deep", item["signal_score"], item["distinct_feed_count"], item["confidence_score"])
 
-    if not hydrated_groups:
-        _retire_entries(db, pool_ids + suppressed_dup_ids)
-        return {"status": "no_signal", "pool_count": len(pool_rows), "edition": None}
+    groups = []
+    for theme, items in by_theme.items():
+        items.sort(key=rank, reverse=True)
+        groups.append({"theme": theme, "items": items})
+    groups.sort(key=lambda group: rank(group["items"][0]), reverse=True)
+    return groups
 
-    all_items_flat.sort(
-        key=lambda x: (
-            _DEPTH_RANK.get(x["depth"], 1),
-            x["signal_score"],
-            x["distinct_feed_count"],
-            x["confidence_score"],
-        ),
-        reverse=True,
-    )
-    deep_used = 0
-    feed_single_counts: dict[str, int] = {}
-    feed_single_deep: dict[str, int] = {}
-    effective_scores: dict[int, float] = {}
-    for item in all_items_flat:
-        score = float(item["signal_score"])
-        if item["distinct_feed_count"] == 1:
-            ft = item["feed_titles"][0]
-            cnt = feed_single_counts.get(ft, 0) + 1
-            feed_single_counts[ft] = cnt
-            if item["depth"] == "deep":
-                dc = feed_single_deep.get(ft, 0) + 1
-                feed_single_deep[ft] = dc
-                if dc > 2:
-                    item["depth"] = "standard"
-            if cnt > 3:
-                score *= 0.72 ** (cnt - 3)
-        if item["depth"] == "deep":
-            if deep_used >= 4:
-                item["depth"] = "standard"
-            else:
-                deep_used += 1
-        effective_scores[id(item)] = score
 
-    for grp in hydrated_groups:
-        grp["items"].sort(
-            key=lambda x: (
-                _DEPTH_RANK.get(x["depth"], 1),
-                effective_scores[id(x)],
-                x["distinct_feed_count"],
-                x["confidence_score"],
-            ),
-            reverse=True,
-        )
-    hydrated_groups.sort(
-        key=lambda g: (
-            max(effective_scores[id(it)] for it in g["items"]),
-            max(_DEPTH_RANK.get(it["depth"], 1) for it in g["items"]),
-            len(g["items"]),
-        ),
-        reverse=True,
-    )
-
-    total_items = len(all_items_flat)
-    edition_title = _strip_internal_ids(written.title)
-    edition_lead = _strip_internal_ids(written.lead)
-    est_minutes = _estimate_reading_minutes(edition_lead, all_items_flat)
-    archived_ids = [eid for eid in pool_ids if eid not in selected_entry_ids] + suppressed_dup_ids
-
+def _commit_edition(
+    db: Database, written: EditionOutput, hydrated_groups: list[dict[str, Any]],
+    *,
+    selected_entry_ids: set[int],
+    archived_ids: list[int],
+    pool_count: int,
+    now_iso: str,
+    local_date_str: str,
+) -> dict[str, Any]:
+    edition_title = written.title
+    edition_lead = written.lead
+    items = [item for group in hydrated_groups for item in group["items"]]
+    total_items = len(items)
+    est_minutes = _estimate_reading_minutes(edition_lead, items)
     with db.transaction() as conn:
         max_row = conn.execute("SELECT COALESCE(MAX(edition_no), 0) AS m FROM editions").fetchone()
         edition_no = int(max_row["m"]) + 1
@@ -709,7 +517,7 @@ def generate_edition(
             "lead": edition_lead,
             "item_count": total_items,
             "estimated_minutes": est_minutes,
-            "pool_count": len(pool_rows),
+            "pool_count": pool_count,
             "groups": hydrated_groups,
             "created_at": now_iso,
         }
@@ -733,37 +541,19 @@ def generate_edition(
         edition_id = int(cur.lastrowid)
         snapshot["id"] = edition_id
 
-        for eid in selected_entry_ids:
-            zh_t = single_zh_titles.get(eid, "")
-            if zh_t:
-                conn.execute(
-                    """
-                    UPDATE entries
-                    SET briefed_edition_id = ?,
-                        status = 'briefed',
-                        zh_title = CASE WHEN zh_title = '' THEN ? ELSE zh_title END
-                    WHERE id = ?
-                    """,
-                    (edition_id, zh_t, eid),
-                )
-                db.index_entry(conn, eid)
-            else:
-                conn.execute(
-                    "UPDATE entries SET briefed_edition_id = ?, status = 'briefed' WHERE id = ?",
-                    (edition_id, eid),
-                )
-
-        if archived_ids:
-            placeholders = ",".join("?" for _ in archived_ids)
-            conn.execute(
-                f"UPDATE entries SET status = 'archived' WHERE id IN ({placeholders})",
-                tuple(archived_ids),
-            )
+        _retire_entries(conn, archived_ids)
+        placeholders = ",".join("?" for _ in selected_entry_ids)
+        cursor = conn.execute(
+            f"UPDATE entries SET briefed_edition_id = ?, status = 'briefed' "
+            f"WHERE status = 'inbox' AND id IN ({placeholders})",
+            (edition_id, *selected_entry_ids),
+        )
+        if cursor.rowcount != len(selected_entry_ids):
+            raise LLMError("候选文章已变更，请重新生成日报")
 
         body_text = " ".join(
             f"{it['title']} {it['summary']} {it['delta_note']}"
-            for grp in hydrated_groups
-            for it in grp["items"]
+            for it in items
         )
         db.upsert_search_doc(
             conn,
@@ -774,4 +564,4 @@ def generate_edition(
             local_date_str,
         )
 
-    return {"status": "ready", "pool_count": len(pool_rows), "edition": snapshot}
+    return {"status": "ready", "pool_count": pool_count, "edition": snapshot}

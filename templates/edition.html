@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import feed_source_links %}
+{% from "_macros.html" import feed_source_links, timeline_node %}
 {% block content %}
 {% set edition_busy = status.job == 'edition' and status.state != 'idle' %}
 {% set edition_error = status.state == 'idle' and status.last_error and status.last_result == 'edition_error' %}
@@ -10,7 +10,7 @@
     data-busy="{{ 'true' if edition_busy else 'false' }}"
     data-last-error="{{ (status.last_error if edition_error else '') | e }}"
   >
-    <header class="hb-page-header-main">
+    <header class="hb-stack-3">
       <h1 class="hb-h1">
         {% if edition and edition.title %}
         {{ edition.title }}
@@ -24,7 +24,7 @@
       <div class="hb-meta hb-edition-meta">
         <span class="hb-edition-date">{{ edition.created_at | local_date }}</span>
         <span class="hb-edition-stats">
-          <span>第 {{ edition.edition_no }} 期</span>
+          <span>{{ edition.item_count }} 篇</span>
           <span class="hb-dot">约 {{ edition.estimated_minutes }} 分钟</span>
         </span>
       </div>
@@ -102,7 +102,9 @@
   </div>
   {% elif edition and edition.groups %}
 
-  {% set show_toc = edition.item_count >= 4 %}
+  <span class="hb-reading-progress" aria-hidden="true"></span>
+  {% set preview_count = 3 %}
+  {% set show_toc = edition.item_count > preview_count %}
   <div class="{% if show_toc %}hb-digest-layout{% endif %}">
     {% if show_toc %}
     <aside class="hb-toc-rail">
@@ -113,13 +115,17 @@
         </summary>
         <div class="hb-toc-groups">
           {% for group in edition.groups %}
-          <div>
-            <div class="hb-toc-group-title">{{ group.theme }}</div>
-            <ul>
-              {% for item in group["items"] %}
-              <li><a href="#item-{{ item.primary_entry_id }}">{{ item.title }}</a></li>
+          {% set items = group["items"] %}
+          <div class="hb-toc-group">
+            <div class="hb-toc-group-title">{{ group.theme }} <span class="hb-muted">{{ items | length }} 篇</span></div>
+            <ul id="toc-group-{{ loop.index }}">
+              {% for item in items %}
+              <li{% if loop.index > preview_count %} class="hb-toc-extra"{% endif %}><a href="#item-{{ item.primary_entry_id }}">{{ item.title }}</a></li>
               {% endfor %}
             </ul>
+            {% if items | length > preview_count %}
+            <button type="button" class="hb-toc-toggle" aria-controls="toc-group-{{ loop.index }}" aria-expanded="false" hidden>展开更多</button>
+            {% endif %}
           </div>
           {% endfor %}
         </div>
@@ -139,13 +145,21 @@
         <div class="hb-feed-list">
           {% for item in group["items"] %}
           <article id="item-{{ item.primary_entry_id }}" class="hb-item hb-depth-{{ item.depth }}">
-            <div class="hb-stack-1">
+            <div class="hb-stack-2">
               <div class="hb-item-head">
                 <div class="hb-meta">
                   {{ feed_source_links(item.sources, item.feed_titles) }}
                 </div>
               </div>
-              <h3 class="hb-item-title"><a href="/entries/{{ item.primary_entry_id }}">{{ item.title }}</a></h3>
+              <h3 class="hb-item-title">
+                {% if item.detail_id %}
+                <a href="/entries/{{ item.detail_id }}">{{ item.title }}</a>
+                {% elif item.original_url %}
+                <a href="{{ item.original_url }}" target="_blank" rel="noopener noreferrer">{{ item.title }} ↗</a>
+                {% else %}
+                {{ item.title }}
+                {% endif %}
+              </h3>
             </div>
 
             {% if item.delta_note %}
@@ -181,30 +195,14 @@
             {% set is_multi_feed = item.distinct_feed_count > 1 %}
             <div class="hb-mini-timeline">
               {% for src in item.sources[:3] %}
-              <div class="hb-mini-timeline-node {% if loop.first %}is-latest{% endif %}">
-                <span class="hb-tabular">{{ src.published_at | local_dt }}</span>
-                {% if is_multi_feed %}<span>{% if src.feed_id %}<a href="/entries?feed_id={{ src.feed_id }}" class="hb-source-link">{{ src.feed_title }}</a>{% else %}{{ src.feed_title }}{% endif %}</span>{% endif %}
-                {% if src.url %}
-                <a href="{{ src.url }}" target="_blank" rel="noopener noreferrer">{{ src.title }} ↗</a>
-                {% else %}
-                <span>{{ src.title }}</span>
-                {% endif %}
-              </div>
+              {{ timeline_node(src, is_multi_feed, loop.first) }}
               {% endfor %}
               {% if item.sources | length > 3 %}
               <details class="hb-timeline-more">
-                <summary class="hb-timeline-toggle">展开其余 {{ item.sources | length - 3 }} 篇</summary>
+                <summary class="hb-timeline-toggle"><span>展开其余 {{ item.sources | length - 3 }} 篇</span><span>收起</span></summary>
                 <div class="hb-timeline-extra">
                   {% for src in item.sources[3:] %}
-                  <div class="hb-mini-timeline-node">
-                    <span class="hb-tabular">{{ src.published_at | local_dt }}</span>
-                    {% if is_multi_feed %}<span>{% if src.feed_id %}<a href="/entries?feed_id={{ src.feed_id }}" class="hb-source-link">{{ src.feed_title }}</a>{% else %}{{ src.feed_title }}{% endif %}</span>{% endif %}
-                    {% if src.url %}
-                    <a href="{{ src.url }}" target="_blank" rel="noopener noreferrer">{{ src.title }} ↗</a>
-                    {% else %}
-                    <span>{{ src.title }}</span>
-                    {% endif %}
-                  </div>
+                  {{ timeline_node(src, is_multi_feed) }}
                   {% endfor %}
                 </div>
               </details>
@@ -212,7 +210,7 @@
             </div>
             {% elif item.sources and item.sources[0].url %}
             <div class="hb-item-footer hb-muted">
-              <a href="{{ item.sources[0].url }}" target="_blank" rel="noopener noreferrer" class="hb-source-link">原网页 ↗</a>
+              <a href="{{ item.sources[0].url }}" target="_blank" rel="noopener noreferrer" class="hb-source-link">阅读原文 ↗</a>
             </div>
             {% endif %}
           </article>

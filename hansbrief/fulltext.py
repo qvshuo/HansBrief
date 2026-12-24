@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import logging
+import threading
+from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 import httpx
 from readability import Document
 
 from hansbrief.config import (
+    FULLTEXT_CONCURRENCY,
     FULLTEXT_TIMEOUT_SECONDS,
     FULLTEXT_USER_AGENT,
     RSS_MAX_RESPONSE_BYTES,
@@ -21,6 +25,7 @@ from hansbrief.text_utils import (
 )
 
 logger = logging.getLogger(__name__)
+_FETCH_SLOTS = threading.BoundedSemaphore(FULLTEXT_CONCURRENCY)
 
 
 class FulltextError(RuntimeError):
@@ -84,14 +89,16 @@ def refresh_entry_fulltext(
 
     url = (row["url"] or "").strip()
     if not url:
-        return {"ok": False, "status": "failed", "updated": False, "error": "该文章没有原网页链接"}
+        return {"ok": False, "status": "failed", "updated": False, "error": "该文章没有原文链接"}
 
     try:
-        safe_html, scraped_plain = fetch_fulltext(url, transport=transport)
+        with _FETCH_SLOTS:
+            safe_html, scraped_plain = fetch_fulltext(url, transport=transport)
     except Exception as exc:
         logger.debug("Fulltext fetch failed for entry %s (%s): %s", entry_id, url, exc)
         meta = json_loads(row["raw_meta_json"], {})
-        meta["fulltext_error"] = str(exc)[:500]
+        error = str(exc) if isinstance(exc, FulltextError) else "未能获取全文，请稍后重试"
+        meta["fulltext_error"] = error
         with db.transaction() as conn:
             conn.execute(
                 """
@@ -102,17 +109,13 @@ def refresh_entry_fulltext(
                 """,
                 (json_dumps(meta), entry_id),
             )
-        return {"ok": False, "status": "failed", "updated": False, "error": str(exc)}
+        return {"ok": False, "status": "failed", "updated": False, "error": error}
 
     meta = json_loads(row["raw_meta_json"], {})
     meta.pop("fulltext_error", None)
 
     new_hash = compute_content_hash(row["raw_title"], scraped_plain)
     language = detect_language(row["raw_title"], scraped_plain)
-    new_zh_title = row["zh_title"] or ""
-    if language != "zh" and new_zh_title == row["raw_title"]:
-        new_zh_title = ""
-
     with db.transaction() as conn:
         conn.execute(
             """
@@ -122,7 +125,7 @@ def refresh_entry_fulltext(
                 content_hash = ?,
                 language = ?,
                 fulltext_status = 'fetched',
-                zh_title = ?,
+                zh_title = CASE WHEN ? != 'zh' AND zh_title = raw_title THEN '' ELSE zh_title END,
                 zh_full_translation = '',
                 raw_meta_json = ?
             WHERE id = ?
@@ -132,20 +135,12 @@ def refresh_entry_fulltext(
                 scraped_plain,
                 new_hash,
                 language,
-                new_zh_title,
+                language,
                 json_dumps(meta),
                 entry_id,
             ),
         )
-        db.index_entry(
-            conn,
-            entry_id,
-            raw_title=row["raw_title"],
-            zh_title=new_zh_title,
-            plain_text=scraped_plain,
-            feed_title=row["feed_title"],
-            author=row["author"],
-        )
+        db.index_entry(conn, entry_id)
 
     return {
         "ok": True,
@@ -155,3 +150,20 @@ def refresh_entry_fulltext(
         "safe_content_html": safe_html,
         "plain_text": scraped_plain,
     }
+
+
+def refresh_fulltexts(
+    db: Database, entry_ids: list[int], *, transport: httpx.BaseTransport | None = None,
+    pool: ThreadPoolExecutor | None = None, stop_event: threading.Event | None = None,
+) -> None:
+    def refresh(eid: int) -> None:
+        if not stop_event or not stop_event.is_set():
+            refresh_entry_fulltext(db, eid, transport=transport)
+
+    with nullcontext(pool) if pool else ThreadPoolExecutor(max_workers=FULLTEXT_CONCURRENCY) as executor:
+        futures = [executor.submit(refresh, eid) for eid in entry_ids]
+        for future in as_completed(futures):
+            try:
+                future.result()
+            except ValueError as exc:
+                logger.debug("Skipped fulltext refresh: %s", exc)

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -12,15 +12,15 @@ from typing import Any
 import httpx
 
 from hansbrief.config import (
+    FULLTEXT_CONCURRENCY,
     RSS_FETCH_CONCURRENCY,
     RSS_INITIAL_LOOKBACK_HOURS,
     RSS_MAX_ARTICLE_AGE_DAYS,
-    RSS_MAX_ENTRIES_INITIAL,
     RSS_POLL_INTERVAL_MINUTES,
 )
 from hansbrief.db import Database, json_dumps, utc_now_iso
-from hansbrief.fulltext import refresh_entry_fulltext
-from hansbrief.rss import ParsedEntry, ParsedFeed, fetch_feed
+from hansbrief.fulltext import refresh_fulltexts
+from hansbrief.rss import FeedFetchError, ParsedEntry, ParsedFeed, fetch_feed
 from hansbrief.text_utils import (
     canonicalize_url,
     compute_content_hash,
@@ -47,15 +47,15 @@ def _get_feed_lock(db: Database, feed_id: int) -> threading.Lock:
         return lock
 
 
-@dataclass(frozen=True)
+@dataclass
 class SyncResult:
-    feeds_checked: int
-    feeds_succeeded: int
-    feeds_failed: int
-    feeds_not_modified: int
-    fetched: int
-    inserted: int
-    seeded_skipped: int
+    feeds_checked: int = 0
+    feeds_succeeded: int = 0
+    feeds_failed: int = 0
+    feeds_not_modified: int = 0
+    fetched: int = 0
+    inserted: int = 0
+    seeded_skipped: int = 0
 
 
 def add_feed(
@@ -141,6 +141,7 @@ def update_feed(
                 if dup:
                     raise ValueError("该订阅链接已存在")
                 updates["feed_url"] = norm_url
+                updates["last_checked_at"] = None
                 updates["etag"] = ""
                 updates["last_modified"] = ""
                 updates["consecutive_errors"] = 0
@@ -196,10 +197,8 @@ def _ingest_feed_entries(
     now_dt: datetime,
     *,
     initial_lookback_hours: int = RSS_INITIAL_LOOKBACK_HOURS,
-    max_entries_initial: int = RSS_MAX_ENTRIES_INITIAL,
     max_article_age_days: int = RSS_MAX_ARTICLE_AGE_DAYS,
-    fulltext_transport: httpx.BaseTransport | None = None,
-) -> tuple[int, int]:
+) -> tuple[int, int, list[int]]:
     now_iso = now_dt.isoformat(timespec="seconds")
     feed_id = int(feed_row["feed_id"])
     is_initial_check = feed_row["last_checked_at"] is None
@@ -207,27 +206,7 @@ def _ingest_feed_entries(
         timespec="seconds"
     )
 
-    effective_title = (feed_row["title"] or parsed.title or "").strip()
     effective_site_url = (feed_row["site_url"] or parsed.site_url or "").strip()
-    effective_desc = (feed_row["description"] or parsed.description or "").strip()
-
-    if parsed.not_modified:
-        with db.transaction() as conn:
-            conn.execute(
-                """
-                UPDATE feeds
-                SET etag = ?,
-                    last_modified = ?,
-                    last_checked_at = ?,
-                    next_check_at = ?,
-                    consecutive_errors = 0,
-                    last_error = '',
-                    last_seen_at = ?
-                WHERE feed_id = ?
-                """,
-                (parsed.etag, parsed.last_modified, now_iso, next_check_iso, now_iso, feed_id),
-            )
-        return 0, 0
 
     initial_cutoff_dt = now_dt - timedelta(hours=initial_lookback_hours)
     stale_cutoff_dt = now_dt - timedelta(days=max_article_age_days)
@@ -236,9 +215,7 @@ def _ingest_feed_entries(
         parsed.entries, key=lambda e: e.published_at, reverse=True
     )
 
-    inserted = 0
     seeded_skipped = 0
-    initial_kept = 0
     new_eligible_ids: list[int] = []
 
     uids = [e.entry_uid for e in sorted_entries]
@@ -271,8 +248,15 @@ def _ingest_feed_entries(
         prepared.append((item, raw_title, safe_html, plain_text, canonical, content_hash))
 
     with db.transaction() as conn:
+        current = conn.execute(
+            "SELECT * FROM feeds WHERE feed_id = ? AND feed_url = ?",
+            (feed_id, feed_row["feed_url"]),
+        ).fetchone()
+        if current is None:
+            return 0, 0, []
+        effective_title = current["title"] or parsed.title
         urls = [p[4] for p in prepared if p[4]]
-        hashes = [p[5] for p in prepared if p[5]]
+        hashes = [p[5] for p in prepared if p[3]]
 
         seen_urls: set[str] = set()
         if urls:
@@ -298,18 +282,10 @@ def _ingest_feed_entries(
             pub_dt = parse_iso_utc(item.published_at) or now_dt
             published_iso = pub_dt.isoformat(timespec="seconds")
 
-            skip = False
-            if (canonical and canonical in seen_urls) or (content_hash and content_hash in seen_hashes):
-                skip = True
-            elif is_initial_check:
-                if pub_dt >= initial_cutoff_dt and initial_kept < max_entries_initial:
-                    initial_kept += 1
-                elif initial_kept == 0 and pub_dt >= stale_cutoff_dt:
-                    initial_kept += 1
-                else:
-                    skip = True
-            elif not item.date_missing and pub_dt < stale_cutoff_dt:
-                skip = True
+            skip = (canonical and canonical in seen_urls) or (plain_text and content_hash in seen_hashes)
+            if not item.date_missing:
+                cutoff = initial_cutoff_dt if is_initial_check and new_eligible_ids else stale_cutoff_dt
+                skip = skip or pub_dt < cutoff
 
             if skip:
                 conn.execute(
@@ -321,7 +297,7 @@ def _ingest_feed_entries(
 
             if canonical:
                 seen_urls.add(canonical)
-            if content_hash:
+            if plain_text:
                 seen_hashes.add(content_hash)
 
             language = detect_language(raw_title, plain_text)
@@ -360,7 +336,6 @@ def _ingest_feed_entries(
                 ),
             )
             entry_id = int(cursor.lastrowid)
-            inserted += 1
             new_eligible_ids.append(entry_id)
             db.index_entry(
                 conn,
@@ -370,7 +345,6 @@ def _ingest_feed_entries(
                 plain_text=plain_text,
                 feed_title=effective_title,
                 author=item.author,
-                is_new=True,
             )
 
         conn.execute(
@@ -390,8 +364,8 @@ def _ingest_feed_entries(
             """,
             (
                 effective_title,
-                effective_site_url,
-                effective_desc,
+                current["site_url"] or parsed.site_url,
+                current["description"] or parsed.description,
                 parsed.etag,
                 parsed.last_modified,
                 now_iso,
@@ -401,25 +375,7 @@ def _ingest_feed_entries(
             ),
         )
 
-    if bool(feed_row["fetch_fulltext"]) and new_eligible_ids:
-        ft_workers = max(1, min(4, len(new_eligible_ids)))
-        with ThreadPoolExecutor(max_workers=ft_workers) as ft_pool:
-            futs = [
-                ft_pool.submit(
-                    refresh_entry_fulltext,
-                    db,
-                    eid,
-                    transport=fulltext_transport,
-                )
-                for eid in new_eligible_ids
-            ]
-            for fut in as_completed(futs):
-                try:
-                    fut.result()
-                except Exception as exc:
-                    logger.debug("Feed fulltext fetch failed: %s", exc)
-
-    return inserted, seeded_skipped
+    return len(new_eligible_ids), seeded_skipped, new_eligible_ids if current["fetch_fulltext"] else []
 
 
 def _record_feed_error(
@@ -429,8 +385,7 @@ def _record_feed_error(
     errors = int(feed_row["consecutive_errors"] or 0) + 1
     backoff_minutes = min(1440, RSS_POLL_INTERVAL_MINUTES * (2 ** max(0, errors - 1)))
     next_check_iso = (now_dt + timedelta(minutes=backoff_minutes)).isoformat(timespec="seconds")
-    now_iso = now_dt.isoformat(timespec="seconds")
-    err_msg = str(error)[:500]
+    err_msg = str(error)[:500] if isinstance(error, FeedFetchError) else "订阅内容处理失败，请检查订阅源"
     logger.warning(
         "Feed %s (%s) fetch failed (#%s, next retry in %sm): %s",
         feed_id,
@@ -443,13 +398,12 @@ def _record_feed_error(
         conn.execute(
             """
             UPDATE feeds
-            SET last_checked_at = ?,
-                next_check_at = ?,
+            SET next_check_at = ?,
                 consecutive_errors = ?,
                 last_error = ?
-            WHERE feed_id = ?
+            WHERE feed_id = ? AND feed_url = ?
             """,
-            (now_iso, next_check_iso, errors, err_msg, feed_id),
+            (next_check_iso, errors, err_msg, feed_id, feed_row["feed_url"]),
         )
 
 
@@ -461,10 +415,9 @@ def sync_feeds(
     now: datetime | None = None,
     transport: httpx.BaseTransport | None = None,
     fulltext_transport: httpx.BaseTransport | None = None,
-    on_progress: Callable[[str], None] | None = None,
     initial_lookback_hours: int = RSS_INITIAL_LOOKBACK_HOURS,
-    max_entries_initial: int = RSS_MAX_ENTRIES_INITIAL,
     max_article_age_days: int = RSS_MAX_ARTICLE_AGE_DAYS,
+    stop_event: threading.Event | None = None,
 ) -> SyncResult:
     now_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_iso = now_dt.isoformat(timespec="seconds")
@@ -472,49 +425,34 @@ def sync_feeds(
     with db.read() as conn:
         if feed_id is not None:
             rows = conn.execute(
-                "SELECT * FROM feeds WHERE feed_id = ?", (feed_id,)
+                "SELECT feed_id FROM feeds WHERE feed_id = ?", (feed_id,)
             ).fetchall()
         elif force:
             rows = conn.execute(
-                "SELECT * FROM feeds WHERE enabled = 1 ORDER BY feed_id ASC"
+                "SELECT feed_id FROM feeds WHERE enabled = 1 ORDER BY feed_id ASC"
             ).fetchall()
         else:
             rows = conn.execute(
                 """
-                SELECT * FROM feeds
+                SELECT feed_id FROM feeds
                 WHERE enabled = 1 AND (next_check_at IS NULL OR next_check_at <= ?)
                 ORDER BY COALESCE(next_check_at, '') ASC, feed_id ASC
                 """,
                 (now_iso,),
             ).fetchall()
 
+    result = SyncResult(feeds_checked=len(rows))
     if not rows:
-        return SyncResult(
-            feeds_checked=0,
-            feeds_succeeded=0,
-            feeds_failed=0,
-            feeds_not_modified=0,
-            fetched=0,
-            inserted=0,
-            seeded_skipped=0,
-        )
+        return result
 
-    feeds_succeeded = 0
-    feeds_failed = 0
-    feeds_not_modified = 0
-    fetched_total = 0
-    inserted_total = 0
-    seeded_total = 0
-    completed = 0
-    total = len(rows)
-
-    def _sync_one(row: Any) -> tuple[bool, bool, int, int, int]:
-        fid = int(row["feed_id"])
+    def _sync_one(fid: int) -> tuple[bool, int, int, int] | None:
         with _get_feed_lock(db, fid):
+            if stop_event and stop_event.is_set():
+                return None
             with db.read() as conn:
                 fresh = conn.execute("SELECT * FROM feeds WHERE feed_id = ?", (fid,)).fetchone()
-            if fresh is None:
-                return False, False, 0, 0, 0
+            if fresh is None or (feed_id is None and not fresh["enabled"]):
+                return None
             try:
                 parsed = fetch_feed(
                     fresh["feed_url"],
@@ -523,42 +461,42 @@ def sync_feeds(
                     transport=transport,
                     now=now_dt,
                 )
+                ins, seeded, fulltext_ids = _ingest_feed_entries(
+                    db,
+                    fresh,
+                    parsed,
+                    now_dt,
+                    initial_lookback_hours=initial_lookback_hours,
+                    max_article_age_days=max_article_age_days,
+                )
+                if fulltext_ids:
+                    refresh_fulltexts(
+                        db, fulltext_ids, pool=fulltext_pool, transport=fulltext_transport, stop_event=stop_event
+                    )
+            except sqlite3.Error:
+                raise
             except Exception as exc:
                 _record_feed_error(db, fresh, exc, now_dt)
-                return False, False, 0, 0, 0
-            ins, seeded = _ingest_feed_entries(
-                db,
-                fresh,
-                parsed,
-                now_dt,
-                initial_lookback_hours=initial_lookback_hours,
-                max_entries_initial=max_entries_initial,
-                max_article_age_days=max_article_age_days,
-                fulltext_transport=fulltext_transport,
-            )
-            fetched = 0 if parsed.not_modified else len(parsed.entries)
-            return True, parsed.not_modified, fetched, ins, seeded
+                return None
+            return parsed.not_modified, len(parsed.entries), ins, seeded
 
-    if on_progress:
-        on_progress("刷新订阅…")
-
-    workers = max(1, min(RSS_FETCH_CONCURRENCY, total))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_sync_one, row) for row in rows]
-        for fut in as_completed(futures):
-            ok, not_mod, fetched, ins, seeded = fut.result()
-            completed += 1
-            if not ok:
-                feeds_failed += 1
-            else:
-                feeds_succeeded += 1
-                if not_mod:
-                    feeds_not_modified += 1
-                fetched_total += fetched
-                inserted_total += ins
-                seeded_total += seeded
-            if on_progress:
-                on_progress("刷新订阅…")
+    workers = min(RSS_FETCH_CONCURRENCY, len(rows))
+    with (
+        ThreadPoolExecutor(max_workers=FULLTEXT_CONCURRENCY) as fulltext_pool,
+        ThreadPoolExecutor(max_workers=workers) as pool,
+    ):
+        futures = [pool.submit(_sync_one, row["feed_id"]) for row in rows]
+        for future in as_completed(futures):
+            outcome = future.result()
+            if outcome is None:
+                result.feeds_failed += 1
+                continue
+            not_modified, fetched, inserted, skipped = outcome
+            result.feeds_succeeded += 1
+            result.feeds_not_modified += int(not_modified)
+            result.fetched += fetched
+            result.inserted += inserted
+            result.seeded_skipped += skipped
 
     with db.transaction() as conn:
         conn.execute(
@@ -566,33 +504,4 @@ def sync_feeds(
             (now_iso,),
         )
 
-    return SyncResult(
-        feeds_checked=total,
-        feeds_succeeded=feeds_succeeded,
-        feeds_failed=feeds_failed,
-        feeds_not_modified=feeds_not_modified,
-        fetched=fetched_total,
-        inserted=inserted_total,
-        seeded_skipped=seeded_total,
-    )
-
-
-def sync_feed(
-    db: Database,
-    feed_id: int,
-    *,
-    force: bool = True,
-    now: datetime | None = None,
-    transport: httpx.BaseTransport | None = None,
-    fulltext_transport: httpx.BaseTransport | None = None,
-    on_progress: Callable[[str], None] | None = None,
-) -> SyncResult:
-    return sync_feeds(
-        db,
-        force=force,
-        feed_id=feed_id,
-        now=now,
-        transport=transport,
-        fulltext_transport=fulltext_transport,
-        on_progress=on_progress,
-    )
+    return result

@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
+import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -35,7 +36,7 @@ from hansbrief.opml import export_opml, import_opml
 from hansbrief.prompts import PromptLoader
 from hansbrief.rss import FeedFetchError, close_shared_client, discover_feeds
 from hansbrief.scheduler import EditorialScheduler
-from hansbrief.sync import add_feed, sync_feed, sync_feeds, update_feed
+from hansbrief.sync import add_feed, sync_feeds, update_feed
 from hansbrief.text_utils import (
     build_highlight_snippet,
     format_local_date,
@@ -118,10 +119,21 @@ def _get_config(app: FastAPI) -> AppConfig:
     return load_config(app.state.config_path)
 
 
-def _resolve_profile(existing: Any, incoming: ProfileInput | TestLLMRequest) -> dict[str, Any]:
+def _origin(url: str, label: str) -> tuple[str, str, int | None]:
+    try:
+        parsed = httpx.URL(url)
+    except (httpx.InvalidURL, ValueError) as exc:
+        raise ValueError(f"{label}接口地址无效") from exc
+    if parsed.scheme not in {"http", "https"} or not parsed.host:
+        raise ValueError(f"{label}接口地址无效")
+    return parsed.scheme, parsed.host, parsed.port
+
+
+def _resolve_profile(existing: Any, incoming: ProfileInput, label: str) -> dict[str, Any]:
     data = existing.model_dump(mode="json")
     data["base_url"] = incoming.base_url.strip()
     data["model"] = incoming.model.strip()
+    origin = _origin(data["base_url"], label) if data["base_url"] else None
     submitted = incoming.api_key.strip()
     if _is_masked_key(submitted):
         submitted = ""
@@ -129,8 +141,10 @@ def _resolve_profile(existing: Any, incoming: ProfileInput | TestLLMRequest) -> 
         data["api_key"] = ""
     elif submitted:
         data["api_key"] = submitted
-    else:
-        data["api_key"] = existing.api_key
+    elif not origin:
+        data["api_key"] = ""
+    elif existing.api_key and (not existing.base_url or origin != _origin(existing.base_url, label)):
+        raise ValueError(f"{label}接口地址已更换，请重新填写 API 密钥")
     return data
 
 
@@ -144,10 +158,6 @@ def _find_story_in_snapshot(snapshot: dict[str, Any], entry_id: int) -> dict[str
             ):
                 return it
     return None
-
-
-def _format_local_dt(val: str | None, tz_name: str) -> str:
-    return format_local_dt(val, get_zoneinfo(tz_name))
 
 
 def _paragraphs(val: str | None) -> list[str]:
@@ -186,6 +196,29 @@ def _format_search_hit(hit: dict[str, Any], query: str) -> dict[str, Any]:
     }
 
 
+def _resolve_edition_links(db: Database, items: list[dict[str, Any]]) -> None:
+    ids = {src["entry_id"] for item in items for src in item["sources"]}
+    if not ids:
+        return
+    placeholders = ",".join("?" for _ in ids)
+    with db.read() as conn:
+        rows = conn.execute(f"SELECT id FROM entries WHERE id IN ({placeholders})", tuple(ids))
+        available = {r[0] for r in rows}
+    for item in items:
+        _resolve_story_links(item, available)
+
+
+def _resolve_story_links(item: dict[str, Any], available: set[int]) -> None:
+    sources = item["sources"]
+    for source in sources:
+        source["unavailable"] = source["entry_id"] not in available
+    primary = item["primary_entry_id"]
+    item["detail_id"] = primary if primary in available else next(
+        (s["entry_id"] for s in sources if not s["unavailable"]), None
+    )
+    item["original_url"] = next((s["url"] for s in sources if s.get("url")), "")
+
+
 def _render_edition_page(request: Request, edition_id: int | None) -> HTMLResponse:
     app = request.app
     db: Database = app.state.db
@@ -222,6 +255,7 @@ def _render_edition_page(request: Request, edition_id: int | None) -> HTMLRespon
         edition_data["item_count"] = int(row["item_count"])
         edition_data["estimated_minutes"] = int(row["estimated_minutes"])
         edition_data["created_at"] = row["created_at"]
+        _resolve_edition_links(db, [item for group in edition_data.get("groups", []) for item in group["items"]])
 
     tz = get_zoneinfo(config.edition.timezone)
     edition_options = [
@@ -232,42 +266,26 @@ def _render_edition_page(request: Request, edition_id: int | None) -> HTMLRespon
         )
         for r in all_rows
     ]
-    option_ids = [int(r["id"]) for r in all_rows]
     current_id = edition_data["id"] if edition_data else None
     current_edition_date = (
         format_local_date(edition_data["created_at"], tz, with_weekday=False)
         if edition_data
         else ""
     )
-    if current_id is not None and current_id in option_ids:
-        idx = option_ids.index(current_id)
-        prev_edition_id = option_ids[idx + 1] if idx < len(option_ids) - 1 else None
-        next_edition_id = option_ids[idx - 1] if idx > 0 else None
-    elif edition_data is not None:
-        current_no = int(edition_data["edition_no"])
-        edition_options.append(
-            (
-                str(current_id),
-                current_no,
-                current_edition_date,
-            )
-        )
+    prev_edition_id = next_edition_id = None
+    if edition_data:
+        current_no = edition_data["edition_no"]
+        if not any(r["id"] == current_id for r in all_rows):
+            edition_options.append((str(current_id), current_no, current_edition_date))
         with db.read() as conn:
-            prev_row = conn.execute(
-                "SELECT id FROM editions WHERE edition_no < ? ORDER BY edition_no DESC LIMIT 1",
-                (current_no,),
+            prev_edition_id, next_edition_id = conn.execute(
+                """
+                SELECT (SELECT id FROM editions WHERE edition_no < ? ORDER BY edition_no DESC LIMIT 1),
+                       (SELECT id FROM editions WHERE edition_no > ? ORDER BY edition_no LIMIT 1)
+                """,
+                (current_no, current_no),
             ).fetchone()
-            next_row = conn.execute(
-                "SELECT id FROM editions WHERE edition_no > ? ORDER BY edition_no ASC LIMIT 1",
-                (current_no,),
-            ).fetchone()
-        prev_edition_id = int(prev_row["id"]) if prev_row else None
-        next_edition_id = int(next_row["id"]) if next_row else None
-    else:
-        prev_edition_id = None
-        next_edition_id = None
 
-    status = scheduler.get_status(config)
     page_title = (
         (edition_data.get("title") or "日报")
         if (edition_id is not None and edition_data)
@@ -284,7 +302,7 @@ def _render_edition_page(request: Request, edition_id: int | None) -> HTMLRespon
             "current_edition_date": current_edition_date,
             "prev_edition_id": prev_edition_id,
             "next_edition_id": next_edition_id,
-            "status": status,
+            "status": scheduler.job_status,
             "has_feeds": has_feeds_row is not None,
             "llm_ready": config.is_llm_ready(),
         },
@@ -363,7 +381,6 @@ def _register_pages(app: FastAPI) -> None:
             ).fetchone()
             total = int(count_row[0])
             inbox_count = int(count_row[1])
-            has_editions = conn.execute("SELECT 1 FROM editions LIMIT 1").fetchone() is not None
             total_pages = max(1, (total + per_page - 1) // per_page)
             page = min(page, total_pages)
             offset = (page - 1) * per_page
@@ -372,9 +389,8 @@ def _register_pages(app: FastAPI) -> None:
                 SELECT e.id, e.feed_id, e.feed_title, e.url, e.raw_title, e.zh_title,
                        e.language, substr(e.zh_full_translation, 1, 2400) AS zh_full_translation,
                        substr(e.plain_text, 1, 240) AS plain_text, e.published_at,
-                       e.briefed_edition_id, ed.edition_no
+                       e.briefed_edition_id
                 FROM entries e
-                LEFT JOIN editions ed ON ed.id = e.briefed_edition_id
                 {where_clause}
                 ORDER BY e.published_at DESC, e.id DESC
                 LIMIT ? OFFSET ?
@@ -428,7 +444,6 @@ def _register_pages(app: FastAPI) -> None:
                 "entries": entries,
                 "total": total,
                 "inbox_count": inbox_count,
-                "has_editions": has_editions,
                 "page": page,
                 "total_pages": total_pages,
                 "active_feed": active_feed,
@@ -446,61 +461,32 @@ def _register_pages(app: FastAPI) -> None:
             edition_row = None
             if row["briefed_edition_id"] is not None:
                 edition_row = conn.execute(
-                    "SELECT id, edition_no, snapshot_json FROM editions WHERE id = ?",
+                    "SELECT snapshot_json FROM editions WHERE id = ?",
                     (int(row["briefed_edition_id"]),),
                 ).fetchone()
 
-            entry_data = dict(row)
-            entry_data["safe_content_html"] = sanitize_html(
-                entry_data.get("raw_content_html") or "",
-                base_url=entry_data.get("url") or "",
-            )
-            entry_data["safe_translation_html"] = sanitize_html(
-                entry_data.get("zh_full_translation") or "",
-                base_url=entry_data.get("url") or "",
-            )
-
-            story: dict[str, Any] | None = None
-            edition_meta: dict[str, Any] | None = None
+            story = None
             if edition_row:
-                edition_meta = {"id": int(edition_row["id"]), "edition_no": int(edition_row["edition_no"])}
-                snap = json_loads(edition_row["snapshot_json"], {})
-                story = _find_story_in_snapshot(snap, entry_id)
-
-            source_entries: list[dict[str, Any]] = [entry_data]
+                story = _find_story_in_snapshot(json_loads(edition_row["snapshot_json"], {}), entry_id)
+            source_rows = {entry_id: row}
             if story:
-                ordered_ids: list[int] = []
-                for s in story.get("sources", []):
-                    raw_sid = s.get("entry_id")
-                    if raw_sid is None:
-                        continue
-                    sid = int(raw_sid)
-                    if sid not in ordered_ids:
-                        ordered_ids.append(sid)
-                if entry_id not in ordered_ids:
-                    ordered_ids.insert(0, entry_id)
-                other_ids = [sid for sid in ordered_ids if sid != entry_id]
+                other_ids = [s["entry_id"] for s in story["sources"] if s["entry_id"] != entry_id]
                 if other_ids:
                     ph = ",".join("?" for _ in other_ids)
-                    src_rows = conn.execute(
-                        f"SELECT * FROM entries WHERE id IN ({ph})",
-                        other_ids,
-                    ).fetchall()
-                    by_id: dict[int, dict[str, Any]] = {entry_id: entry_data}
-                    for sr in src_rows:
-                        sd = dict(sr)
-                        sd["safe_content_html"] = sanitize_html(
-                            sd.get("raw_content_html") or "",
-                            base_url=sd.get("url") or "",
-                        )
-                        sd["safe_translation_html"] = sanitize_html(
-                            sd.get("zh_full_translation") or "",
-                            base_url=sd.get("url") or "",
-                        )
-                        by_id[int(sd["id"])] = sd
-                    loaded = [by_id[sid] for sid in ordered_ids if sid in by_id]
-                    if loaded:
-                        source_entries = loaded
+                    for source in conn.execute(f"SELECT * FROM entries WHERE id IN ({ph})", other_ids):
+                        source_rows[source["id"]] = source
+
+        entries = {}
+        for source_id, source_row in source_rows.items():
+            data = dict(source_row)
+            data["safe_content_html"] = sanitize_html(data["raw_content_html"], base_url=data["url"])
+            data["safe_translation_html"] = sanitize_html(data["zh_full_translation"], base_url=data["url"])
+            entries[source_id] = data
+        entry_data = entries[entry_id]
+        source_entries = [entry_data]
+        if story:
+            _resolve_story_links(story, set(entries))
+            source_entries = [entries[s["entry_id"]] for s in story["sources"] if not s["unavailable"]]
 
         has_translatable = any(se.get("language") != "zh" for se in source_entries)
         translating_ids = get_translating_entry_ids(db)
@@ -512,7 +498,6 @@ def _register_pages(app: FastAPI) -> None:
                 "page_title": (story["title"] if story else None) or entry_data["zh_title"] or entry_data["raw_title"],
                 "entry": entry_data,
                 "story": story,
-                "edition_meta": edition_meta,
                 "source_entries": source_entries,
                 "has_translatable": has_translatable,
                 "translating_ids": translating_ids,
@@ -535,7 +520,7 @@ def _register_pages(app: FastAPI) -> None:
             ).fetchall()
             sync_state = conn.execute("SELECT last_sync_at FROM sync_state WHERE id = 1").fetchone()
         feeds = [dict(r) for r in rows]
-        syncing = request.app.state.scheduler.get_status(_get_config(request.app))["state"] == "syncing"
+        syncing = request.app.state.scheduler.job_status.state == "syncing"
         return templates.TemplateResponse(
             request,
             "feeds.html",
@@ -575,13 +560,12 @@ def _register_api(app: FastAPI) -> None:
         db: Database = request.app.state.db
         scheduler: EditorialScheduler = request.app.state.scheduler
         with db.read() as conn:
-            conn.execute("SELECT 1").fetchone()
-        st = scheduler.get_status(_get_config(request.app))
+            conn.execute("SELECT 1 FROM sync_state").fetchone()
         return {
             "status": "ok",
             "db": "ok",
             "scheduler_running": scheduler.running,
-            "state": st["state"],
+            "state": scheduler.job_status.state,
         }
 
     @app.get("/api/status")
@@ -605,24 +589,31 @@ def _register_api(app: FastAPI) -> None:
             return JSONResponse({"ok": False, "error": "请先前往「设置」配置通用模型"}, status_code=400)
 
         if not scheduler.trigger_edition(sync_first=req.sync_first):
-            return JSONResponse({"ok": False, "error": "正在更新，请稍候"}, status_code=409)
+            job = scheduler.job_status.job
+            error = "正在刷新订阅，请稍后再更新日报" if job == "sync" else "正在更新日报，请稍候"
+            return JSONResponse({"ok": False, "job": job, "error": error}, status_code=409)
         return JSONResponse({"ok": True, "started": True})
 
     @app.post("/api/settings")
     def api_save_settings(request: Request, body: SettingsUpdateRequest) -> JSONResponse:
         try:
+            models_changed = False
+
             def _apply(cfg: AppConfig) -> None:
-                raw_general = _resolve_profile(cfg.llm.general, body.general)
-                raw_translate = _resolve_profile(cfg.llm.translate, body.translate)
+                nonlocal models_changed
+                previous = cfg.llm.model_copy()
+                raw_general = _resolve_profile(cfg.llm.general, body.general, "通用模型")
+                raw_translate = _resolve_profile(cfg.llm.translate, body.translate, "翻译模型")
                 cfg.llm.general = cfg.llm.general.model_validate(raw_general)
                 cfg.llm.translate = cfg.llm.translate.model_validate(raw_translate)
+                models_changed = cfg.llm != previous
                 cfg.editorial.excludes = [s.strip() for s in body.excludes if s.strip()]
                 cfg.edition.schedule_time = body.schedule_time.strip()
                 cfg.edition.timezone = body.timezone.strip() or "Asia/Shanghai"
 
             validated = update_config(_apply, request.app.state.config_path)
             if request.app.state.start_scheduler:
-                request.app.state.scheduler.notify_translate()
+                request.app.state.scheduler.notify_translate(models_changed=models_changed)
             return JSONResponse({"ok": True, "secret_status": validated.secret_status()})
         except ValidationError as exc:
             return JSONResponse({"ok": False, "error": _format_validation_error(exc)}, status_code=422)
@@ -683,8 +674,8 @@ def _register_api(app: FastAPI) -> None:
                     target_title = candidates[0].title
 
         try:
-            feed = add_feed(
-                db,
+            feed = await asyncio.to_thread(
+                add_feed, db,
                 feed_url=target_url,
                 title=target_title,
                 fetch_fulltext=body.fetch_fulltext,
@@ -739,7 +730,7 @@ def _register_api(app: FastAPI) -> None:
             exists = conn.execute("SELECT 1 FROM feeds WHERE feed_id = ?", (feed_id,)).fetchone()
         if not exists:
             return JSONResponse({"ok": False, "error": "找不到该订阅"}, status_code=404)
-        res = sync_feed(db, feed_id, force=True)
+        res = sync_feeds(db, feed_id=feed_id, force=True)
         if request.app.state.start_scheduler:
             request.app.state.scheduler.notify_translate()
         with db.read() as conn:
@@ -781,12 +772,14 @@ def _register_api(app: FastAPI) -> None:
     @app.post("/api/test/llm")
     def api_test_llm(request: Request, body: TestLLMRequest) -> JSONResponse:
         config = _get_config(request.app)
+        label = "翻译模型" if body.profile == "translate" else "通用模型"
         base_profile = config.llm.general if body.profile == "general" else config.llm.translate
         try:
-            merged = base_profile.model_validate(_resolve_profile(base_profile, body))
+            merged = base_profile.model_validate(_resolve_profile(base_profile, body, label))
         except ValidationError as exc:
             return JSONResponse({"ok": False, "error": _format_validation_error(exc)}, status_code=422)
-        label = "翻译模型" if body.profile == "translate" else "通用模型"
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         if not (merged.base_url and merged.model and merged.api_key):
             return JSONResponse(
                 {"ok": False, "error": f"请完整填写{label}的接口地址、模型名称与 API 密钥"},
@@ -812,7 +805,8 @@ def _register_api(app: FastAPI) -> None:
                 return JSONResponse({"ok": False, "error": "正在更新，请稍候"}, status_code=409)
             return JSONResponse({"ok": True, "started": True})
         try:
-            return JSONResponse({"ok": True, **sync_feeds(request.app.state.db, force=force).__dict__})
+            result = await asyncio.to_thread(sync_feeds, request.app.state.db, force=force)
+            return JSONResponse({"ok": True, **result.__dict__})
         except (FeedFetchError, ValueError) as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
         except Exception:
@@ -920,7 +914,7 @@ def create_app(
             hasher.update(asset_path.read_bytes())
     templates.env.globals["asset_v"] = hasher.hexdigest()[:8]
     templates.env.filters["local_date"] = lambda v: format_local_date(v, get_zoneinfo(_get_config(app).edition.timezone))
-    templates.env.filters["local_dt"] = lambda v: _format_local_dt(v, _get_config(app).edition.timezone)
+    templates.env.filters["local_dt"] = lambda v: format_local_dt(v, get_zoneinfo(_get_config(app).edition.timezone))
     templates.env.filters["paragraphs"] = _paragraphs
     templates.env.filters["zh_fulltext_status"] = lambda v: _FULLTEXT_STATUS_ZH.get(v, v or "")
 

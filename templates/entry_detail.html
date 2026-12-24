@@ -1,12 +1,12 @@
 {% extends "base.html" %}
-{% from "_macros.html" import feed_source_links %}
+{% from "_macros.html" import feed_source_links, timeline_node %}
 {% block content %}
 {% set is_multi_source = source_entries | length > 1 %}
 {% set show_view_tabs = story or has_translatable %}
 {% set default_tab = 'summary' if story else ('translation' if has_translatable else 'original') %}
 <article class="hb-stack-6">
   <header class="hb-stack-4">
-    <a href="{{ '/editions/' ~ edition_meta.id if edition_meta else '/entries' }}" class="hb-back-link" data-action="nav-back">
+    <a href="{{ '/editions/' ~ entry.briefed_edition_id if entry.briefed_edition_id else '/entries' }}" class="hb-back-link" data-action="nav-back">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
       <span>返回</span>
     </a>
@@ -27,9 +27,6 @@
           {% set ft_label = entry.fulltext_status | zh_fulltext_status %}
           <span class="hb-dot" id="entry-fulltext-status"{% if not ft_label %} hidden{% endif %}>{{ ft_label }}</span>
         {% endif %}
-        {% if edition_meta %}
-        <span class="hb-dot"><a href="/editions/{{ edition_meta.id }}" class="hb-source-link">第 {{ edition_meta.edition_no }} 期日报</a></span>
-        {% endif %}
       </div>
     </div>
 
@@ -45,7 +42,7 @@
           {% if has_translatable %}
           <button type="button" role="tab" id="entry-tab-translation" aria-controls="entry-panel-translation" aria-selected="{{ 'true' if default_tab == 'translation' else 'false' }}" tabindex="{{ '0' if default_tab == 'translation' else '-1' }}">译文</button>
           {% endif %}
-          <button type="button" role="tab" id="entry-tab-original" aria-controls="entry-panel-original" aria-selected="{{ 'true' if default_tab == 'original' else 'false' }}" tabindex="{{ '0' if default_tab == 'original' else '-1' }}">{% if is_multi_source %}原文 ({{ source_entries | length }}){% else %}原文{% endif %}</button>
+          <button type="button" role="tab" id="entry-tab-original" aria-controls="entry-panel-original" aria-selected="{{ 'true' if default_tab == 'original' else 'false' }}" tabindex="{{ '0' if default_tab == 'original' else '-1' }}">{% if is_multi_source %}原文（{{ source_entries | length }}）{% else %}原文{% endif %}</button>
         </nav>
       </div>
       {% endif %}
@@ -54,7 +51,7 @@
       {% endif %}
       {% if show_entry_actions %}
       <div class="hb-row">
-        <a href="{{ entry.url }}" target="_blank" rel="noopener noreferrer" class="btn" data-variant="outline">原网页 ↗</a>
+        <a href="{{ entry.url }}" target="_blank" rel="noopener noreferrer" class="btn" data-variant="outline">阅读原文 ↗</a>
         <button type="button" class="btn" data-variant="outline" data-action="fetch-fulltext" data-entry-id="{{ entry.id }}">获取全文</button>
       </div>
       {% endif %}
@@ -99,15 +96,7 @@
         <h2 class="hb-section-title">相关来源</h2>
         <div class="hb-mini-timeline">
           {% for src in story.sources %}
-          <div class="hb-mini-timeline-node {% if loop.first %}is-latest{% endif %}">
-            <span class="hb-tabular">{{ src.published_at | local_dt }}</span>
-            {% if is_multi_feed %}<span>{% if src.feed_id %}<a href="/entries?feed_id={{ src.feed_id }}" class="hb-source-link">{{ src.feed_title }}</a>{% else %}{{ src.feed_title }}{% endif %}</span>{% endif %}
-            {% if src.url %}
-            <a href="{{ src.url }}" target="_blank" rel="noopener noreferrer">{{ src.title }} ↗</a>
-            {% else %}
-            <span>{{ src.title }}</span>
-            {% endif %}
-          </div>
+          {{ timeline_node(src, is_multi_feed, loop.first) }}
           {% endfor %}
         </div>
       </section>
@@ -130,18 +119,12 @@
               </div>
               <div class="hb-row hb-row-tight">
                 {% if se.url %}
-                <a href="{{ se.url }}" target="_blank" rel="noopener noreferrer" class="btn" data-variant="ghost" data-size="sm">原网页 ↗</a>
+                <a href="{{ se.url }}" target="_blank" rel="noopener noreferrer" class="btn" data-variant="ghost" data-size="sm">阅读原文 ↗</a>
                 <button type="button" class="btn" data-variant="ghost" data-size="sm" data-action="fetch-fulltext" data-entry-id="{{ se.id }}">获取全文</button>
                 {% endif %}
               </div>
             </div>
-            <h3 class="hb-source-title">
-              {% if se.url %}
-              <a href="{{ se.url }}" target="_blank" rel="noopener noreferrer">{{ se.zh_title or se.raw_title }}</a>
-              {% else %}
-              {{ se.zh_title or se.raw_title }}
-              {% endif %}
-            </h3>
+            <h3 class="hb-source-title">{{ se.zh_title or se.raw_title }}</h3>
           </header>
           <div id="original-content-box-{{ se.id }}" class="typeset">
             {% if se.safe_content_html %}

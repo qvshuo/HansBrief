@@ -7,7 +7,7 @@
       : { method };
     try {
       const resp = await fetch(url, opts);
-      const data = await resp.json().catch(() => ({ ok: false, error: resp.statusText || "请求失败" }));
+      const data = await resp.json().catch(() => ({ ok: false, error: "请求失败，请稍后重试" }));
       return { ok: resp.ok && data.ok !== false, status: resp.status, data };
     } catch (_) {
       return { ok: false, status: 0, data: { ok: false, error: "网络连接失败，请稍后重试" } };
@@ -16,6 +16,12 @@
   const postJSON = (url, body = {}) => requestJSON("POST", url, body);
 
   function notify(title, category = "info") {
+    const feedback = document.querySelector("dialog[open] .hb-dialog-feedback");
+    if (feedback) {
+      feedback.classList.toggle("hb-danger", category === "error");
+      feedback.textContent = title;
+      return;
+    }
     const t = $("toaster");
     if (t?.toast) t.toast({ category, title, duration: category === "error" ? 4000 : 2400 });
   }
@@ -82,6 +88,9 @@
       if (close) { const d = $(close.dataset.closeDialog); if (d?.open) d.close(); return; }
       if (e.target instanceof HTMLDialogElement && e.target.open && e.target.id !== "hb-confirm-dialog") e.target.close();
     });
+    for (const feedback of document.querySelectorAll(".hb-dialog-feedback")) {
+      feedback.closest("dialog").addEventListener("close", () => { feedback.textContent = ""; });
+    }
     $("hb-add-feed-dialog")?.addEventListener("close", () => {
       $("add-feed-form")?.reset();
       const box = $("feed-discover-results");
@@ -154,7 +163,7 @@
         postJSON("/api/status/dismiss").catch(() => {});
       } else if (st.last_result === "empty" || st.last_result === "no_signal") {
         setEditionBusy(head, btn, stageEl, false);
-        notify(st.last_result === "empty" ? "暂无新内容" : "暂无可入选的新内容", "info");
+        notify(st.last_result === "empty" ? "暂无新内容" : "本次没有需要报道的新内容", "info");
       } else if (st.last_result === "ready") {
         const target = st.latest_edition_id ? `/editions/${st.latest_edition_id}` : "/";
         window.location.href = target;
@@ -181,14 +190,13 @@
     if (sub) sub.hidden = sub.textContent.trim() === zhTitle;
   }
 
-  function watchTranslation(eid, { graceTicks = 0 } = {}) {
+  function watchTranslation(eid) {
     const key = String(eid);
     if (translationPollers.has(key)) return;
     const box = $(`full-translation-box-${eid}`) || $("full-translation-box");
     const hint = $(`translation-empty-hint-${eid}`) || $("translation-empty-hint");
     const btn = document.querySelector(`[data-action='translate-full'][data-entry-id='${eid}']`);
     if (!box) return;
-    let remainingGrace = graceTicks;
     const poller = createPoller(async () => {
       if (document.hidden) return;
       const res = await requestJSON("GET", `/api/entries/${eid}/translation`);
@@ -204,12 +212,7 @@
         return;
       }
       if (res.data.translating) {
-        remainingGrace = 0;
         if (btn) { btn.disabled = true; btn.textContent = "翻译中…"; btn.dataset.translating = "true"; }
-        return;
-      }
-      if (remainingGrace > 0) {
-        remainingGrace -= 1;
         return;
       }
       poller.stop();
@@ -239,7 +242,7 @@
         const stageEl = $("hb-progress-stage");
         setEditionBusy(head, genBtn, stageEl, true, "刷新订阅…");
         const res = await postJSON("/api/editions/generate", { sync_first: true });
-        if (res.ok || res.status === 409) pollEdition(head, genBtn, stageEl);
+        if (res.ok || (res.status === 409 && res.data.job === "edition")) pollEdition(head, genBtn, stageEl);
         else { setEditionBusy(head, genBtn, stageEl, false); notify(res.data.error || "更新失败", "error"); }
         return;
       }
@@ -249,18 +252,9 @@
         const eid = ftBtn.dataset.entryId;
         const res = await withBusy(ftBtn, "获取中…", () => postJSON(`/api/entries/${eid}/fetch-fulltext`, {}));
         if (res.ok && res.data.updated) {
-          const box = $(`original-content-box-${eid}`) || $("original-content-box");
-          if (box && res.data.safe_content_html) box.innerHTML = res.data.safe_content_html;
-          const st = $(`entry-fulltext-status-${eid}`) || $("entry-fulltext-status");
-          if (st) { st.textContent = "全文"; st.hidden = false; }
-          const tBox = $(`full-translation-box-${eid}`) || $("full-translation-box");
-          const tHint = $(`translation-empty-hint-${eid}`) || $("translation-empty-hint");
-          if (tBox) { tBox.innerHTML = ""; tBox.hidden = true; }
-          if (tHint) {
-            tHint.hidden = false;
-            watchTranslation(eid, { graceTicks: 2 });
-          }
-          notify("已获取全文", "success");
+          const tab = document.querySelector("#entry-view-tabs [aria-selected=true]");
+          history.replaceState({ refreshedTab: tab?.id || "entry-tab-original", scrollY }, "");
+          location.reload();
         } else notify(res.data.error || "未能获取全文", "error");
         return;
       }
@@ -341,26 +335,82 @@
     });
   }
 
-  function initDigestToc() {
+  function initDigestReading() {
+    const progress = document.querySelector(".hb-reading-progress");
+    if (!progress) return;
+    const fallback = !CSS.supports("animation-timeline: scroll(root)");
     const toc = $("hb-digest-toc");
-    if (!toc) return;
-    const mq = matchMedia("(min-width: 1280px)");
-    const sync = () => { toc.open = mq.matches; };
-    sync();
-    mq.addEventListener("change", sync);
-    const links = Array.from(toc.querySelectorAll("a[href^='#item-']"));
-    if (!links.length || !("IntersectionObserver" in window)) return;
-    let activeId = null;
-    const topOffset = (document.querySelector(".hb-header")?.offsetHeight || 56) + 16;
-    const obs = new IntersectionObserver((entries) => {
-      const vis = entries.filter((x) => x.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-      const id = vis[0]?.target.id;
-      if (id && id !== activeId) {
-        activeId = id;
-        links.forEach((a) => a.classList.toggle("is-current", a.getAttribute("href") === `#${id}`));
+    if (!toc && !fallback) return;
+
+    const desktop = matchMedia("(min-width: 1280px)");
+    const links = Array.from(toc?.querySelectorAll("a") || []);
+    const items = links.map(link => $(link.hash.slice(1)));
+    const rail = toc?.parentElement;
+    let current = null;
+
+    function revealCurrent() {
+      if (!current || !desktop.matches || !toc.open) return;
+      const link = current.getBoundingClientRect();
+      const bounds = rail.getBoundingClientRect();
+      if (link.top < bounds.top) rail.scrollTop += link.top - bounds.top;
+      if (link.bottom > bounds.bottom) rail.scrollTop += link.bottom - bounds.bottom;
+    }
+
+    function renderGroup(button) {
+      const expanded = button.getAttribute("aria-expanded") === "true";
+      const extras = $(button.getAttribute("aria-controls")).querySelectorAll(".hb-toc-extra");
+      for (const row of extras) row.hidden = !expanded && !row.contains(current);
+      button.hidden = !expanded && extras.length === 1 && !extras[0].hidden;
+      button.textContent = expanded ? "收起" : "展开更多";
+    }
+
+    const toggles = toc?.querySelectorAll(".hb-toc-toggle") || [];
+    if (toc) {
+      const sync = () => { toc.open = desktop.matches; };
+      sync();
+      desktop.addEventListener("change", sync);
+      toc.addEventListener("toggle", revealCurrent);
+      for (const button of toggles) {
+        button.addEventListener("click", () => {
+          button.setAttribute("aria-expanded", String(button.getAttribute("aria-expanded") !== "true"));
+          renderGroup(button);
+        });
       }
-    }, { rootMargin: `-${topOffset}px 0px -65% 0px`, threshold: 0 });
-    links.forEach((a) => { const t = $(a.getAttribute("href").slice(1)); if (t) obs.observe(t); });
+    }
+
+    function update() {
+      const root = document.documentElement;
+      const range = root.scrollHeight - root.clientHeight;
+      if (fallback) {
+        const fraction = range > 0 ? Math.min(1, Math.max(0, scrollY / range)) : 0;
+        progress.style.transform = `scaleX(${fraction})`;
+      }
+      if (!items.length) return;
+      const offset = parseFloat(getComputedStyle(items[0]).scrollMarginTop) + 1;
+      let first = 0;
+      let end = items.length;
+      while (first < end) {
+        const mid = Math.floor((first + end) / 2);
+        if (items[mid].getBoundingClientRect().top <= offset) first = mid + 1;
+        else end = mid;
+      }
+      const atEnd = range > 0 && scrollY >= range - 1;
+      const next = atEnd ? links.at(-1) : links[Math.max(0, first - 1)];
+      if (current === next) return;
+      current?.removeAttribute("aria-current");
+      current = next;
+      current.setAttribute("aria-current", "location");
+      toggles.forEach(renderGroup);
+      revealCurrent();
+    }
+
+    window.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", () => {
+      update();
+      revealCurrent();
+    });
+    new ResizeObserver(update).observe(document.body);
+    update();
   }
 
   function initFeedsPage() {
@@ -429,7 +479,7 @@
       syncAllPoller = createPoller(async () => {
         if (document.hidden) return;
         const st = await requestJSON("GET", "/api/status");
-        if (st.ok && st.data.state === "idle") {
+        if (st.ok && st.data.state === "idle" && !document.querySelector("dialog[open]")) {
           syncAllPoller.stop();
           location.reload();
         }
@@ -465,24 +515,28 @@
       dz.addEventListener("drop", (e) => { const f = e.dataTransfer?.files?.[0]; if (f) { dropped = f; if (fl) fl.textContent = f.name; } });
     }
 
+    async function importOpml(btn, xml) {
+      const res = await withBusy(btn, "导入中…", () => postJSON("/api/feeds/opml/import", { xml }));
+      if (!res.ok) return notify(res.data.error || "导入失败", "error");
+      const { added, updated, skipped, invalid, errors } = res.data;
+      if (added || updated) $("hb-opml-dialog").addEventListener("close", () => location.reload(), { once: true });
+      const summary = `新增 ${added}，更新 ${updated}，跳过 ${skipped}，无效 ${invalid}`;
+      notify([summary, ...errors].join("\n"), invalid ? "error" : "success");
+    }
+
     $("btn-import-opml-file")?.addEventListener("click", async (e) => {
       const btn = e.currentTarget;
       const f = dropped || fi?.files?.[0];
       if (!f) return notify("请选择文件", "error");
       const xml = (await f.text()).trim();
       if (!xml) return notify("文件为空", "error");
-      const res = await withBusy(btn, "导入中…", () => postJSON("/api/feeds/opml/import", { xml }));
-      if (res.ok) location.reload();
-      else notify(res.data.error || "导入失败", "error");
+      await importOpml(btn, xml);
     });
 
-    $("btn-import-opml-text")?.addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      const xml = $("opml-xml-input")?.value?.trim();
+    $("btn-import-opml-text")?.addEventListener("click", (e) => {
+      const xml = $("opml-xml-input").value.trim();
       if (!xml) return notify("请先粘贴 OPML 内容", "error");
-      const res = await withBusy(btn, "导入中…", () => postJSON("/api/feeds/opml/import", { xml }));
-      if (res.ok) location.reload();
-      else notify(res.data.error || "导入失败", "error");
+      return importOpml(e.currentTarget, xml);
     });
   }
 
@@ -497,12 +551,11 @@
       const raw = inp.value.trim();
       return (!raw && inp.dataset.configured === "true") ? { api_key: "", clear_api_key: true } : { api_key: raw, clear_api_key: false };
     };
-    const setKey = (id, ok) => {
-      const inp = $(id);
-      if (!inp) return;
-      inp.dataset.configured = inp.dataset.masked = ok ? "true" : "false";
-      inp.value = ok ? MASK : "";
-    };
+    const profile = (name) => ({
+      base_url: val(`llm-${name}-base-url`),
+      model: val(`llm-${name}-model`),
+      ...readKey(`llm-${name}-api-key`),
+    });
     ["llm-general-api-key", "llm-translate-api-key"].forEach((id) => {
       const inp = $(id);
       inp?.addEventListener("focus", () => { if (inp.dataset.masked === "true") inp.select(); });
@@ -524,25 +577,20 @@
       el.setAttribute("aria-invalid", "true");
       el.focus();
     };
-    const snapshot = () => JSON.stringify([
-      val("llm-general-base-url"),
-      val("llm-general-model"),
-      $("llm-general-api-key")?.value ?? "",
-      $("llm-general-api-key")?.dataset.masked ?? "",
-      val("llm-translate-base-url"),
-      val("llm-translate-model"),
-      $("llm-translate-api-key")?.value ?? "",
-      $("llm-translate-api-key")?.dataset.masked ?? "",
-      $("editorial-excludes")?.value ?? "",
-      val("edition-schedule"),
-      val("edition-timezone"),
-    ]);
-    let savedSnap = snapshot();
-    const isDirty = () => snapshot() !== savedSnap;
+    const settings = () => ({
+      general: profile("general"),
+      translate: profile("translate"),
+      excludes: val("editorial-excludes").split(/\n/).map((s) => s.trim()).filter(Boolean),
+      schedule_time: val("edition-schedule"),
+      timezone: val("edition-timezone") || "Asia/Shanghai",
+    });
+    let savedSnap = JSON.stringify(settings());
+    let saving = false;
+    const isDirty = () => JSON.stringify(settings()) !== savedSnap;
     const syncDirty = () => {
       const dirty = isDirty();
       if (unsavedHint) unsavedHint.hidden = !dirty;
-      if (saveBtn) saveBtn.disabled = !dirty;
+      if (saveBtn) saveBtn.disabled = saving || !dirty;
     };
     syncExcludesCount();
     syncDirty();
@@ -563,32 +611,41 @@
 
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const base = val("llm-general-base-url"), model = val("llm-general-model");
-      const generalKey = readKey("llm-general-api-key");
-      const hasGeneralKey = Boolean(generalKey.api_key) || ($("llm-general-api-key")?.dataset.masked === "true" && !generalKey.clear_api_key);
-      if ((base || model || hasGeneralKey) && (!base || !model)) {
-        markInvalid(base ? "llm-general-model" : "llm-general-base-url");
+      if (saving || !isDirty()) return;
+      if (!form.reportValidity()) return;
+      const submitted = settings();
+      const { base_url, model, api_key } = submitted.general;
+      if ((base_url || model || api_key || $("llm-general-api-key").dataset.masked === "true") && (!base_url || !model)) {
+        markInvalid(base_url ? "llm-general-model" : "llm-general-base-url");
         return notify("请填写通用模型的接口地址与模型名称", "error");
       }
-      const doSave = () => postJSON("/api/settings", {
-        general: { base_url: base, model, ...generalKey },
-        translate: { base_url: val("llm-translate-base-url"), model: val("llm-translate-model"), ...readKey("llm-translate-api-key") },
-        excludes: val("editorial-excludes").split(/\n/).map((s) => s.trim()).filter(Boolean),
-        schedule_time: val("edition-schedule") || "08:00",
-        timezone: val("edition-timezone") || "Asia/Shanghai",
-      });
-      const res = saveBtn ? await withBusy(saveBtn, "保存中…", doSave) : await doSave();
+      saving = true;
+      const res = await withBusy(saveBtn, "保存中…", () => postJSON("/api/settings", submitted));
+      saving = false;
       if (res.ok) {
-        setKey("llm-general-api-key", !!res.data.secret_status?.general);
-        setKey("llm-translate-api-key", !!res.data.secret_status?.translate);
-        savedSnap = snapshot();
+        for (const name of ["general", "translate"]) {
+          const key = $(`llm-${name}-api-key`);
+          const configured = Boolean(res.data.secret_status[name]);
+          const current = readKey(key.id);
+          const unchanged = current.api_key === submitted[name].api_key &&
+            current.clear_api_key === submitted[name].clear_api_key;
+          key.dataset.configured = String(configured);
+          if (unchanged) {
+            key.dataset.masked = String(configured);
+            key.value = configured ? MASK : "";
+          }
+          submitted[name].api_key = "";
+          submitted[name].clear_api_key = false;
+        }
+        savedSnap = JSON.stringify(submitted);
         syncExcludesCount();
-        notify("设置已保存", "success");
+        notify(isDirty() ? "已保存提交的设置，仍有未保存的修改" : "设置已保存", "success");
       } else {
         const msg = res.data.error || "保存失败";
         if (msg.includes("时区")) markInvalid("edition-timezone");
         else if (msg.includes("时间")) markInvalid("edition-schedule");
-        else if (msg.includes("接口地址")) markInvalid("llm-general-base-url");
+        else if (msg.includes("API 密钥")) markInvalid(msg.includes("翻译模型") ? "llm-translate-api-key" : "llm-general-api-key");
+        else if (msg.includes("接口地址")) markInvalid(msg.includes("翻译模型") ? "llm-translate-base-url" : "llm-general-base-url");
         else if (msg.includes("通用模型")) markInvalid("llm-general-model");
         notify(msg, "error");
       }
@@ -599,12 +656,19 @@
       const btn = e.target.closest("[data-test-profile]");
       if (!btn) return;
       const p = btn.dataset.testProfile;
-      const res = await withBusy(btn, "测试中…", () => postJSON("/api/test/llm", { profile: p, base_url: val(`llm-${p}-base-url`), model: val(`llm-${p}-model`), ...readKey(`llm-${p}-api-key`) }));
+      const res = await withBusy(btn, "测试中…", () => postJSON("/api/test/llm", { profile: p, ...profile(p) }));
       notify(res.ok ? "连接成功" : res.data.error || "连接失败", res.ok ? "success" : "error");
     });
   }
 
   document.addEventListener("DOMContentLoaded", () => {
+    if (history.state?.refreshedTab !== undefined) {
+      const { refreshedTab, scrollY } = history.state;
+      history.replaceState(null, "");
+      $(refreshedTab)?.click();
+      window.scrollTo(0, scrollY);
+      notify("已获取全文", "success");
+    }
     initDialogs();
     initActions();
     const head = $("hb-edition-head");
@@ -619,7 +683,7 @@
     document.querySelectorAll("[data-action='translate-full'][data-translating='true']").forEach((b) => {
       if (b.dataset.entryId) watchTranslation(b.dataset.entryId);
     });
-    initDigestToc();
+    initDigestReading();
     initFeedsPage();
     initSettingsPage();
   });

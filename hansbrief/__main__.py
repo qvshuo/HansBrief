@@ -18,7 +18,7 @@ from hansbrief.edition import generate_edition
 from hansbrief.llm import LLMClient
 from hansbrief.opml import export_opml, import_opml
 from hansbrief.prompts import PromptLoader
-from hansbrief.sync import add_feed, sync_feed, sync_feeds
+from hansbrief.sync import add_feed, sync_feeds
 from hansbrief.web import create_app
 
 
@@ -84,10 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(config_path)
 
         if cmd == "sync":
-            if args.feed_id is not None:
-                result = sync_feed(db, args.feed_id, force=True)
-            else:
-                result = sync_feeds(db, force=args.force)
+            result = sync_feeds(db, feed_id=args.feed_id, force=args.force or args.feed_id is not None)
             print(json.dumps(result.__dict__, ensure_ascii=False, indent=2))
             return 0
 

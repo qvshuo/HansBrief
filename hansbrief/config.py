@@ -9,7 +9,7 @@ from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -19,9 +19,9 @@ RSS_TIMEOUT_SECONDS = 25
 RSS_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 RSS_USER_AGENT = "HansBrief/2.0 (+https://github.com/qvshuo/HansBrief)"
 RSS_INITIAL_LOOKBACK_HOURS = 168
-RSS_MAX_ENTRIES_INITIAL = 8
 RSS_MAX_ARTICLE_AGE_DAYS = 14
 
+FULLTEXT_CONCURRENCY = 4
 FULLTEXT_TIMEOUT_SECONDS = 20
 FULLTEXT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -32,8 +32,9 @@ LLM_RETRY_LIMIT = 2
 TRANSLATE_CHUNK_CONCURRENCY = 4
 TRANSLATE_ARTICLE_CONCURRENCY = 2
 EDITION_MEMORY_COUNT = 10
-EDITION_MAX_POOL = 80
-EDITION_MAX_ITEMS = 16
+EDITION_SELECT_BATCH = 80
+EDITION_WRITE_BATCH = 16
+EDITION_DEEP_LIMIT = 4
 CACHE_TTL_DAYS = 60
 
 
@@ -70,27 +71,9 @@ class LLMProfile(BaseModel):
 _TRANSLATE_TASKS = frozenset({"translate_content", "translate_title"})
 
 
-def _default_general_profile() -> LLMProfile:
-    return LLMProfile(
-        base_url="",
-        api_key="",
-        model="",
-        temperature=0.2,
-    )
-
-
-def _default_translate_profile() -> LLMProfile:
-    return LLMProfile(
-        base_url="",
-        api_key="",
-        model="",
-        temperature=0.1,
-    )
-
-
 class LLMConfig(BaseModel):
-    general: LLMProfile = Field(default_factory=_default_general_profile)
-    translate: LLMProfile = Field(default_factory=_default_translate_profile)
+    general: LLMProfile = Field(default_factory=LLMProfile)
+    translate: LLMProfile = Field(default_factory=lambda: LLMProfile(temperature=0.1))
 
     @field_validator("general")
     @classmethod
@@ -147,7 +130,7 @@ class EditionConfig(BaseModel):
         cleaned = (value or "").strip() or "Asia/Shanghai"
         try:
             ZoneInfo(cleaned)
-        except (ZoneInfoNotFoundError, Exception) as exc:
+        except (ValueError, KeyError) as exc:
             raise ValueError("时区格式无效，例如 Asia/Shanghai") from exc
         return cleaned
 

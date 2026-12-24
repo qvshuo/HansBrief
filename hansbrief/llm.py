@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any, TypeVar
 
 import httpx
@@ -19,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
+_GENERAL_REQUEST_LOCK = threading.Lock()
 _STREAM_READ_TIMEOUT = 600
 _TEST_READ_TIMEOUT = 120
 
@@ -31,7 +33,11 @@ class LLMTimeoutError(LLMError):
     pass
 
 
-class LLMContextLengthError(LLMError):
+class LLMLengthError(LLMError):
+    pass
+
+
+class LLMContextLengthError(LLMLengthError):
     pass
 
 
@@ -206,6 +212,7 @@ class LLMClient:
         messages: list[dict[str, str]],
         json_mode: bool,
         *,
+        serial: bool,
         on_stream_progress: Callable[[int, int], None] | None = None,
         timeout_override: int | None = None,
     ) -> tuple[str, int | None, int | None]:
@@ -231,7 +238,6 @@ class LLMClient:
 
         retries = LLM_RETRY_LIMIT
         delay = 1.5
-        last_error: Exception | None = None
         read_timeout = timeout_override or _STREAM_READ_TIMEOUT
         req_timeout = httpx.Timeout(connect=30.0, read=float(read_timeout), write=60.0, pool=30.0)
         client = self._get_http_client()
@@ -251,8 +257,13 @@ class LLMClient:
             return ""
 
         while True:
+            if self._stop_event is not None and self._stop_event.is_set():
+                raise LLMError("任务已取消")
             try:
-                with client.stream("POST", url, headers=headers, json=payload, timeout=req_timeout) as response:
+                with (
+                    _GENERAL_REQUEST_LOCK if serial else nullcontext(),
+                    client.stream("POST", url, headers=headers, json=payload, timeout=req_timeout) as response,
+                ):
                     if response.status_code >= 400:
                         response.read()
                         err_text = response.text
@@ -300,6 +311,7 @@ class LLMClient:
                         content_chars = 0
                         thinking_chars = 0
                         last_emit = 0.0
+                        done = False
                         for line in response.iter_lines():
                             if self._stop_event is not None and self._stop_event.is_set():
                                 raise LLMError("任务已取消")
@@ -310,13 +322,11 @@ class LLMClient:
                                 continue
                             raw_chunk = stripped[5:].strip()
                             if raw_chunk == "[DONE]":
+                                done = True
                                 break
-                            try:
-                                chunk_obj = json.loads(raw_chunk)
-                            except json.JSONDecodeError:
-                                continue
-                            if not isinstance(chunk_obj, dict):
-                                continue
+                            chunk_obj = json.loads(raw_chunk)
+                            if not isinstance(chunk_obj, dict) or chunk_obj.get("error"):
+                                raise LLMError("模型流式响应异常")
                             usage_obj = chunk_obj.get("usage")
                             if isinstance(usage_obj, dict):
                                 if usage_obj.get("prompt_tokens") is not None:
@@ -347,6 +357,8 @@ class LLMClient:
                                         on_stream_progress(content_chars, thinking_chars)
                                     except Exception:
                                         pass
+                        if not done and not finish_reason:
+                            raise LLMError("模型流式响应提前结束")
                         content = "".join(content_parts).strip()
                     else:
                         response.read()
@@ -362,9 +374,11 @@ class LLMClient:
                         p_tokens = usage.get("prompt_tokens")
                         c_tokens = usage.get("completion_tokens")
 
-                if finish_reason == "length" and (not content or not json_mode):
-                    raise LLMError("模型输出被截断")
+                if finish_reason == "length":
+                    raise LLMLengthError("模型输出被截断")
 
+                if finish_reason in {"error", "content_filter"}:
+                    raise LLMError("模型未能完整返回内容")
                 if not content:
                     raise LLMError("模型未返回有效内容")
 
@@ -378,7 +392,6 @@ class LLMClient:
                 httpx.ConnectTimeout,
                 httpx.HTTPStatusError,
             ) as exc:
-                last_error = exc
                 if transient_attempts < retries:
                     logger.warning(
                         "LLM transient failure (attempt %s/%s), retrying in %.1fs: %s",
@@ -399,7 +412,6 @@ class LLMClient:
             except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
                 raise LLMError("模型返回格式异常，请稍后重试") from exc
 
-        raise LLMError(_describe_request_error(last_error))
 
     def _complete(
         self,
@@ -410,6 +422,7 @@ class LLMClient:
         prompt_version: str,
         json_mode: bool,
         schema_cls: type[TModel] | None = None,
+        context: dict[str, Any] | None = None,
         cache_hint: str = "",
         on_progress: Callable[[int, int], None] | None = None,
     ) -> tuple[Any, bool]:
@@ -430,16 +443,17 @@ class LLMClient:
             elif schema_cls is not None:
                 try:
                     raw_obj = json.loads(parsed_json) if parsed_json else extract_json_payload(raw_text)
-                    return schema_cls.model_validate(raw_obj), True
+                    return schema_cls.model_validate(raw_obj, context=context), True
                 except Exception:
                     pass
 
         raw_text, p_tokens, c_tokens = self._request_chat_completion(
-            profile, messages, json_mode=json_mode, on_stream_progress=on_progress
+            profile, messages, json_mode=json_mode, serial=profile is self.config.llm.general,
+            on_stream_progress=on_progress,
         )
         if json_mode and schema_cls is not None:
             try:
-                result: Any = schema_cls.model_validate(extract_json_payload(raw_text))
+                result: Any = schema_cls.model_validate(extract_json_payload(raw_text), context=context)
                 parsed_str: str | None = json_dumps(result.model_dump(mode="json"))
             except Exception as exc:
                 raise LLMError("模型返回格式异常，请稍后重试") from exc
@@ -467,6 +481,7 @@ class LLMClient:
         user_prompt: str,
         prompt_version: str,
         schema_cls: type[TModel],
+        context: dict[str, Any] | None = None,
         cache_hint: str = "",
         on_progress: Callable[[int, int], None] | None = None,
     ) -> tuple[TModel, bool]:
@@ -477,6 +492,7 @@ class LLMClient:
             prompt_version=prompt_version,
             json_mode=True,
             schema_cls=schema_cls,
+            context=context,
             cache_hint=cache_hint,
             on_progress=on_progress,
         )
@@ -516,6 +532,7 @@ class LLMClient:
             profile,
             [{"role": "user", "content": "Reply with OK."}],
             json_mode=False,
+            serial=profile_name == "general",
             timeout_override=_TEST_READ_TIMEOUT,
         )
         return {"ok": True, "model": profile.model, "reply": text[:80]}

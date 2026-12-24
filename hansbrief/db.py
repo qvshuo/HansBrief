@@ -11,7 +11,7 @@ from typing import Any, Iterator
 
 from hansbrief.text_utils import build_fts_query, tokenize_for_search
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 
 
 def utc_now_iso() -> str:
@@ -128,101 +128,6 @@ SCHEMA_INDEX_STATEMENTS: tuple[str, ...] = (
 )
 
 
-def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-
-
-def _drop_columns(conn: sqlite3.Connection, table: str, cols: tuple[str, ...]) -> None:
-    existing = _table_columns(conn, table)
-    for col in cols:
-        if col in existing:
-            conn.execute(f"ALTER TABLE {table} DROP COLUMN {col}")
-
-
-def _migrate_legacy_schema(conn: sqlite3.Connection) -> None:
-    conn.execute("DROP TABLE IF EXISTS schema_migrations")
-
-    entry_cols = _table_columns(conn, "entries")
-    if "status" not in entry_cols:
-        conn.execute("DROP INDEX IF EXISTS idx_entries_pool")
-        conn.execute("ALTER TABLE entries ADD COLUMN status TEXT NOT NULL DEFAULT 'inbox'")
-        if "discarded" in entry_cols:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO seen_uids (feed_id, entry_uid, seen_at)
-                SELECT feed_id, entry_uid, fetched_at
-                FROM entries
-                WHERE briefed_edition_id IS NULL
-                  AND discarded = 1
-                  AND raw_meta_json LIKE '%"skip_reason"%'
-                """
-            )
-            conn.execute(
-                """
-                DELETE FROM search_index
-                WHERE doc_type = 'entry'
-                  AND doc_id IN (
-                      SELECT CAST(id AS TEXT)
-                      FROM entries
-                      WHERE briefed_edition_id IS NULL
-                        AND discarded = 1
-                        AND raw_meta_json LIKE '%"skip_reason"%'
-                  )
-                """
-            )
-            conn.execute(
-                """
-                DELETE FROM entries
-                WHERE briefed_edition_id IS NULL
-                  AND discarded = 1
-                  AND raw_meta_json LIKE '%"skip_reason"%'
-                """
-            )
-            conn.execute(
-                "UPDATE entries SET status = 'briefed' WHERE briefed_edition_id IS NOT NULL"
-            )
-            conn.execute(
-                """
-                UPDATE entries
-                SET status = 'archived'
-                WHERE briefed_edition_id IS NULL AND discarded = 1
-                """
-            )
-
-    entry_cols = _table_columns(conn, "entries")
-    if "zh_full_translation_source" in entry_cols:
-        conn.execute(
-            """
-            UPDATE entries
-            SET zh_full_translation = ''
-            WHERE zh_full_translation_source = 'original_zh'
-            """
-        )
-        conn.execute("ALTER TABLE entries DROP COLUMN zh_full_translation_source")
-    if "discarded" in entry_cols:
-        conn.execute("DROP INDEX IF EXISTS idx_entries_pool")
-        conn.execute("ALTER TABLE entries DROP COLUMN discarded")
-
-    _drop_columns(conn, "entries", ("feed_site_url", "fulltext_fetched_at"))
-    feed_cols = _table_columns(conn, "feeds")
-    if "fetch_fulltext" not in feed_cols:
-        conn.execute(
-            "ALTER TABLE feeds ADD COLUMN fetch_fulltext INTEGER NOT NULL DEFAULT 0"
-        )
-    _drop_columns(conn, "feeds", ("weight", "category", "total_entries", "selected_entries"))
-    _drop_columns(conn, "editions", ("published_date", "pool_count"))
-    _drop_columns(
-        conn,
-        "sync_state",
-        ("last_feeds_checked", "last_feeds_failed", "last_inserted", "last_error", "updated_at"),
-    )
-    idx_row = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_entries_untranslated'"
-    ).fetchone()
-    if idx_row and idx_row[0] and "plain_text" not in idx_row[0]:
-        conn.execute("DROP INDEX idx_entries_untranslated")
-
-
 class Database:
     def __init__(self, db_path: Path) -> None:
         self.path = Path(db_path)
@@ -232,6 +137,8 @@ class Database:
         self._closed = False
 
     def _open(self) -> sqlite3.Connection:
+        if self._closed:
+            raise RuntimeError("数据库已关闭")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.path), timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
@@ -299,18 +206,27 @@ class Database:
     def initialize(self) -> None:
         with self.transaction() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version >= _SCHEMA_VERSION:
+            if version == _SCHEMA_VERSION:
                 return
-            has_existing_entries = (
-                conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entries'"
-                ).fetchone()
-                is not None
-            )
+            if version not in (0, 1) or (version == 0 and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entries'"
+            ).fetchone()):
+                raise RuntimeError("数据库版本不受支持，请先备份并检查版本")
             for stmt in SCHEMA_TABLE_STATEMENTS:
                 conn.execute(stmt)
-            if has_existing_entries:
-                _migrate_legacy_schema(conn)
+            if version == 1:
+                conn.execute("CREATE TEMP TABLE saved_docs AS SELECT * FROM search_index")
+                conn.execute("DELETE FROM search_index")
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO search_index
+                        (rowid, doc_type, doc_id, title_tokens, body_tokens, meta_tokens)
+                    SELECT CASE WHEN doc_type = 'entry' THEN CAST(doc_id AS INTEGER)
+                                ELSE -CAST(doc_id AS INTEGER) END, *
+                    FROM saved_docs
+                    """
+                )
+                conn.execute("DROP TABLE temp.saved_docs")
             for stmt in SCHEMA_INDEX_STATEMENTS:
                 conn.execute(stmt)
             conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
@@ -368,8 +284,7 @@ class Database:
             conn.execute(
                 """
                 DELETE FROM search_index
-                WHERE doc_type = 'entry'
-                  AND doc_id IN (SELECT CAST(id AS TEXT) FROM entries WHERE feed_id = ?)
+                WHERE rowid IN (SELECT id FROM entries WHERE feed_id = ?)
                 """,
                 (feed_id,),
             )
@@ -386,7 +301,6 @@ class Database:
         plain_text: str | None = None,
         feed_title: str | None = None,
         author: str | None = None,
-        is_new: bool = False,
     ) -> None:
         if raw_title is None or plain_text is None:
             row = conn.execute(
@@ -411,7 +325,6 @@ class Database:
             title_index,
             (plain_text or "")[:4000],
             meta_index,
-            is_new=is_new,
         )
 
     def upsert_search_doc(
@@ -422,23 +335,18 @@ class Database:
         title: str,
         body: str,
         meta: str = "",
-        *,
-        is_new: bool = False,
     ) -> None:
-        doc_id_str = str(doc_id)
-        if not is_new:
-            conn.execute(
-                "DELETE FROM search_index WHERE doc_type = ? AND doc_id = ?",
-                (doc_type, doc_id_str),
-            )
+        rowid = int(doc_id) if doc_type == "entry" else -int(doc_id)
         conn.execute(
             """
-            INSERT INTO search_index (doc_type, doc_id, title_tokens, body_tokens, meta_tokens)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT OR REPLACE INTO search_index
+                (rowid, doc_type, doc_id, title_tokens, body_tokens, meta_tokens)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
+                rowid,
                 doc_type,
-                doc_id_str,
+                str(doc_id),
                 tokenize_for_search(title),
                 tokenize_for_search(body),
                 tokenize_for_search(meta),
@@ -462,7 +370,7 @@ class Database:
         with self.read() as conn:
             rows = conn.execute(
                 f"""
-                SELECT s.doc_type, s.doc_id, bm25(search_index, 4.0, 1.5, 1.0) AS rank
+                SELECT s.doc_type, s.doc_id, bm25(search_index, 0, 0, 4.0, 1.5, 1.0) AS rank
                 FROM search_index s
                 WHERE search_index MATCH ?
                 {type_clause}

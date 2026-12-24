@@ -47,7 +47,7 @@
         </div>
         <h3 class="hb-list-title"><a href="{{ r.url }}">{{ r.title }}</a></h3>
         {% if r.snippet_html %}<p class="hb-excerpt">{{ r.snippet_html | safe }}</p>{% endif %}
-        {% if r.external_url %}<a href="{{ r.external_url }}" target="_blank" rel="noopener noreferrer" class="hb-muted hb-small hb-source-link">原网页 ↗</a>{% endif %}
+        {% if r.external_url %}<a href="{{ r.external_url }}" target="_blank" rel="noopener noreferrer" class="hb-muted hb-small hb-source-link">阅读原文 ↗</a>{% endif %}
       </article>
       {% endfor %}
     </div>

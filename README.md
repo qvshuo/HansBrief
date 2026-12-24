@@ -29,14 +29,29 @@ docker compose up -d --build
 
 打开 `http://127.0.0.1:5835`，在「订阅」添加订阅源或导入 OPML，在「设置」填写模型信息，即可生成你的第一期 AI 日报。
 
+日报最多详写 4 条重点，其余新闻用一句话简讯覆盖。同一事件的报道可合并阅读。你可以在「设置」中填写日报排除规则，被排除的文章仍可在「文章」中查看。稿件较多时会分批调用模型，耗时和费用也会增加。
+
 查看日志：
 
 ```shell
 docker compose logs -f
 ```
 
-重新构建：
+### 备份
+
+在项目目录中运行以下命令，备份订阅、文章和日报。每次备份会生成一个带时间戳的文件。
 
 ```shell
-docker compose build --no-cache
+docker compose exec hansbrief uv run --no-sync python -m hansbrief backup "/app/data/backup-$(date +%Y%m%d-%H%M%S).db"
+```
+
+将 `data/` 下生成的备份文件与 `data/config.json` 一起保存到安全位置。配置文件包含 API 密钥，请勿公开分享。
+
+### 更新
+
+建议先备份，再在项目目录中运行以下命令。服务会使用现有数据重新启动。
+
+```shell
+git pull --ff-only
+docker compose up -d --build
 ```

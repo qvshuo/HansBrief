@@ -4,6 +4,7 @@ import hashlib
 import html
 import re
 from datetime import datetime, timezone
+from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import lxml.html
@@ -48,6 +49,9 @@ _BLOCK_TAGS = {
 }
 
 _SAFE_HTML_TAGS = {
+    "article",
+    "div",
+    "section",
     "a",
     "b",
     "blockquote",
@@ -271,14 +275,14 @@ def split_html_blocks(safe_html: str) -> list[str]:
     root = lxml.html.fragment_fromstring(safe_html, create_parent="div")
     blocks: list[str] = []
     if root.text and root.text.strip():
-        blocks.append(root.text.strip())
+        blocks.append(html.escape(root.text.strip(), quote=False))
     for child in root:
         if isinstance(child.tag, str):
             chunk = lxml.html.tostring(child, encoding="unicode", with_tail=False).strip()
             if chunk:
                 blocks.append(chunk)
         if child.tail and child.tail.strip():
-            blocks.append(child.tail.strip())
+            blocks.append(html.escape(child.tail.strip(), quote=False))
     return blocks
 
 
@@ -286,7 +290,11 @@ def normalize_http_url(url: str) -> str:
     raw = (url or "").strip()
     if not raw:
         raise ValueError("请输入链接")
-    parsed = urlparse(raw)
+    try:
+        parsed = urlparse(raw)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("链接格式不正确，请检查域名和端口") from exc
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError("链接格式不正确，需以 http:// 或 https:// 开头")
@@ -304,7 +312,6 @@ def normalize_http_url(url: str) -> str:
     else:
         host_part = ascii_host
 
-    port = parsed.port
     if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
         port = None
     netloc = f"{host_part}:{port}" if port is not None else host_part

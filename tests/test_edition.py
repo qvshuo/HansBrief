@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -102,11 +103,12 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
         sys_p = body["messages"][0]["content"]
         if "第一阶段" in sys_p:
             out = {
+                "excluded": [{"entry_id": eid_ad, "reason": "ad"}],
                 "stories": [
                     {
                         "theme": "数据库",
                         "depth": "deep",
-                        "entry_ids": [eid_pg, 999999],
+                        "entry_ids": [eid_pg],
                         "prior_edition_id": 8888,
                         "working_angle": "核实 CVE 与性能数据",
                     }
@@ -121,7 +123,6 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
                         "theme": "数据库",
                         "items": [
                             {
-                                "depth": "deep",
                                 "title": "PostgreSQL 18.2 修复 CVE-2026-1142",
                                 "summary": "修复逻辑复制内存泄漏 CVE-2026-1142，并行索引构建提速 14%。",
                                 "delta_note": "",
@@ -161,10 +162,12 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
 
     with tmp_db.read() as conn:
         ad_row = conn.execute("SELECT status, briefed_edition_id FROM entries WHERE id = ?", (eid_ad,)).fetchone()
-        pg_row = conn.execute("SELECT status, briefed_edition_id, fulltext_status FROM entries WHERE id = ?", (eid_pg,)).fetchone()
+        pg_row = conn.execute("SELECT status, briefed_edition_id, fulltext_status, zh_title FROM entries WHERE id = ?", (eid_pg,)).fetchone()
     assert ad_row["status"] == "archived" and ad_row["briefed_edition_id"] is None
     assert pg_row["status"] == "briefed" and pg_row["briefed_edition_id"] == ed1_id and pg_row["fulltext_status"] == "fetched"
-    assert any(h["doc_type"] == "entry" and int(h["doc_id"]) == eid_pg for h in tmp_db.search("修复"))
+    assert pg_row["zh_title"] == ""
+    assert tmp_db.search("修复", "edition")[0]["doc_id"] == str(ed1_id)
+    assert tmp_db.search("replication", "entry")[0]["doc_id"] == str(eid_pg)
 
     # Empty pool produces no empty edition
     res_empty = generate_edition(
@@ -194,7 +197,7 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
                 "stories": [
                     {
                         "theme": "数据库",
-                        "depth": "standard",
+                        "depth": "deep",
                         "entry_ids": [eid_follow],
                         "prior_edition_id": ed1_id,
                         "working_angle": "反例复现",
@@ -210,7 +213,6 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
                         "theme": "数据库",
                         "items": [
                             {
-                                "depth": "standard",
                                 "title": "ARM64 高 WAL 场景仍触发 OOM",
                                 "summary": "开发者实测限制 max_slot_wal_keep_size=8GB 后缓解。",
                                 "delta_note": "相对上期官方修复，出现高 WAL 边界反例。",
@@ -347,7 +349,7 @@ def test_translate_adaptive_and_config(
     assert tmp_db.maintenance(cache_ttl_days=60)["pruned_cache"] == 0
 
 
-def test_scoring_guardrail_ordering_and_multisource_counts(
+def test_scoring_ordering_and_multisource_counts(
     tmp_db: Database, app_config: AppConfig
 ) -> None:
     # Same-feed multi-article merge
@@ -390,9 +392,8 @@ def test_scoring_guardrail_ordering_and_multisource_counts(
         body="Feed B reports release.",
         url="https://f3.test/r2",
         published_at="2026-12-22T03:00:00+00:00",
-        feed_title="Feed B",
+        feed_title="Feed A",
     )
-    # Low-confidence item attempting deep depth
     r1 = _seed_entry(
         tmp_db,
         feed_id=4,
@@ -409,9 +410,9 @@ def test_scoring_guardrail_ordering_and_multisource_counts(
         if "第一阶段" in sys_p:
             out = {
                 "stories": [
-                    {"theme": "综合", "depth": "standard", "entry_ids": [s1, s2], "working_angle": "same feed"},
-                    {"theme": "综合", "depth": "standard", "entry_ids": [c1, c2], "working_angle": "cross feed"},
-                    {"theme": "综合", "depth": "deep", "entry_ids": [r1], "working_angle": "rumor"},
+                    {"theme": "综合", "depth": "pulse", "entry_ids": [s1, s2], "working_angle": "same feed"},
+                    {"theme": "综合", "depth": "pulse", "entry_ids": [c1, c2], "working_angle": "cross feed"},
+                    {"theme": "综合", "depth": "pulse", "entry_ids": [r1], "working_angle": "rumor"},
                 ]
             }
         else:
@@ -423,7 +424,6 @@ def test_scoring_guardrail_ordering_and_multisource_counts(
                         "theme": "综合",
                         "items": [
                             {
-                                "depth": "deep",
                                 "title": "未证实爆料",
                                 "summary": "据传明日发布，尚未获官方证实。",
                                 "signal_score": 80,
@@ -433,7 +433,6 @@ def test_scoring_guardrail_ordering_and_multisource_counts(
                                 "entry_ids": [r1],
                             },
                             {
-                                "depth": "standard",
                                 "title": "同源两篇汇总",
                                 "summary": "同源两篇子系统动态合并。",
                                 "signal_score": 60,
@@ -443,7 +442,6 @@ def test_scoring_guardrail_ordering_and_multisource_counts(
                                 "entry_ids": [s1, s2],
                             },
                             {
-                                "depth": "standard",
                                 "title": "跨源两篇汇总",
                                 "summary": "两个独立来源共同印证。",
                                 "signal_score": 78,
@@ -469,12 +467,11 @@ def test_scoring_guardrail_ordering_and_multisource_counts(
     items = res["edition"]["groups"][0]["items"]
     assert len(items) == 3
 
-    # Low-confidence deep item downgraded to standard; sorted by signal_score descending: 80, 78, 60
     assert [it["title"] for it in items] == ["未证实爆料", "跨源两篇汇总", "同源两篇汇总"]
-    assert all(it["depth"] == "standard" for it in items)
+    assert all(it["depth"] == "pulse" for it in items)
 
     cross_item = items[1]
-    assert cross_item["feed_titles"] == ["Feed B", "Feed A"]
+    assert cross_item["feed_titles"] == ["Feed A", "Feed A"]
     assert cross_item["distinct_feed_count"] == 2
     assert cross_item["article_count"] == 2
 
@@ -546,12 +543,13 @@ def test_stratified_pool_fairness_and_char_count(
         if "第一阶段" in sys_p:
             select_user_prompt = usr_p
             pool_block = usr_p.rsplit("）：\n", 1)[1]
-            seen_candidates = [
+            batch = [
                 {"entry_id": int(line.split(" | ", 1)[0][2:]), "raw": line}
                 for line in pool_block.splitlines()
                 if line.startswith("[#")
             ]
-            out = {"stories": []}
+            seen_candidates.extend(batch)
+            out = {"stories": [], "excluded": [{"entry_id": r["entry_id"], "reason": "ad"} for r in batch]}
         else:
             out = {"title": "空", "lead": "", "groups": []}
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(out, ensure_ascii=False)}}]})
@@ -562,13 +560,12 @@ def test_stratified_pool_fairness_and_char_count(
         LLMClient(tmp_db, app_config, transport=httpx.MockTransport(handler)),
         PromptLoader(),
         now=datetime(2026, 12, 22, 23, 0, tzinfo=timezone.utc),
-        max_pool=10,
+        select_batch_size=10,
     )
     assert res["status"] == "no_signal"
-    assert len(seen_candidates) == 10
+    assert len(seen_candidates) == 14
     cand_ids = {c["entry_id"] for c in seen_candidates}
     assert low_e1 in cand_ids and low_e2 in cand_ids
-    # Round-robin interleaving places Quiet Blog near the top (anti Lost-in-the-Middle)
     assert seen_candidates[1]["entry_id"] == low_e1
     assert all("字" in c["raw"] for c in seen_candidates)
     assert "编辑手册" not in select_user_prompt
@@ -668,10 +665,10 @@ def test_llm_streaming_sse_and_fallback(
     assert res_503 == "恢复" and attempts_503 == 2
 
 
-def test_pipeline_guardrails_neardup_interleave_ids_and_groups(
+def test_similar_articles_keep_both_sources_and_interleave_feeds(
     tmp_db: Database, app_config: AppConfig
 ) -> None:
-    from hansbrief.edition import _load_stratified_pool, _strip_internal_ids
+    from hansbrief.edition import _load_inbox, _strip_internal_ids
 
     assert _strip_internal_ids("修复漏洞 [entry_id=12] (entry 34) [#56]") == "修复漏洞"
     assert _strip_internal_ids("issue #123 remains open") == "issue #123 remains open"
@@ -707,11 +704,8 @@ def test_pipeline_guardrails_neardup_interleave_ids_and_groups(
         feed_title="Feed One",
     )
 
-    pool, suppressed = _load_stratified_pool(tmp_db, limit=10)
-    assert suppressed == [reprint_a]
-    assert [int(r["id"]) for r in pool] == [distinct_c, reprint_b]
+    assert [row["id"] for row in _load_inbox(tmp_db)] == [distinct_c, reprint_b, reprint_a]
 
-    # Verify group sorting, Pass 2 depth lock (cannot inflate pulse -> deep), internal ID scrubbing, and dup retirement
     def handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode("utf-8"))
         sys_p = body["messages"][0]["content"]
@@ -721,7 +715,7 @@ def test_pipeline_guardrails_neardup_interleave_ids_and_groups(
             out = {
                 "stories": [
                     {"theme": "Minor", "depth": "pulse", "entry_ids": [distinct_c], "working_angle": "brief"},
-                    {"theme": "Major", "depth": "deep", "entry_ids": [reprint_b], "working_angle": "core"},
+                    {"theme": "Major", "depth": "deep", "entry_ids": [reprint_a, reprint_b], "working_angle": "core"},
                 ]
             }
         else:
@@ -734,7 +728,6 @@ def test_pipeline_guardrails_neardup_interleave_ids_and_groups(
                         "theme": "Minor",
                         "items": [
                             {
-                                "depth": "deep",
                                 "title": "PostgreSQL 19 预览 [#12]",
                                 "summary": "概要（entry 12）",
                                 "signal_score": 55,
@@ -749,24 +742,13 @@ def test_pipeline_guardrails_neardup_interleave_ids_and_groups(
                         "theme": "Major",
                         "items": [
                             {
-                                "depth": "deep",
                                 "title": "Linux 7.5-rc1 发布",
                                 "summary": "调度器与 DRM 驱动更新。",
                                 "signal_score": 92,
                                 "confidence_score": 95,
                                 "facts": [],
                                 "divergence": "",
-                                "entry_ids": [reprint_b],
-                            },
-                            {
-                                "depth": "pulse",
-                                "title": "重复引用应去重",
-                                "summary": "不应出现。",
-                                "signal_score": 80,
-                                "confidence_score": 90,
-                                "facts": [],
-                                "divergence": "",
-                                "entry_ids": [reprint_b],
+                                "entry_ids": [reprint_a, reprint_b],
                             },
                         ],
                     },
@@ -791,7 +773,8 @@ def test_pipeline_guardrails_neardup_interleave_ids_and_groups(
     assert "[#" not in minor_item["title"] and "entry" not in minor_item["summary"]
     with tmp_db.read() as conn:
         sup_row = conn.execute("SELECT status FROM entries WHERE id = ?", (reprint_a,)).fetchone()
-    assert sup_row["status"] == "archived"
+    assert sup_row["status"] == "briefed"
+    assert ed["groups"][0]["items"][0]["article_count"] == 2
 
     from hansbrief.edition import _estimate_reading_minutes
 
@@ -805,3 +788,182 @@ def test_pipeline_guardrails_neardup_interleave_ids_and_groups(
     ]
     assert _estimate_reading_minutes("导读", mixed_items) == 6
 
+
+
+def test_invalid_editorial_response_keeps_inbox_and_allows_retry(tmp_db, app_config):
+    first = _seed_entry(tmp_db, uid="a", title="First", body="A", url="https://a.test")
+    other = _seed_entry(tmp_db, uid="b", title="Second", body="B", url="https://b.test")
+
+    def draft(eid, summary="修复已发布。"):
+        return {"groups": [{"theme": "主题", "items": [{"title": "Issue #123 [edition_id=9]", "summary": summary, "entry_ids": [eid]}]}]}
+
+    responses = iter([
+        {}, {"stories": [{"theme": "主题", "entry_ids": [999]}]},
+        {"stories": [{"theme": "主题", "entry_ids": [first]}], "excluded": [{"entry_id": other, "reason": "ad"}]},
+        {"groups": []}, draft(other), draft(first, "[entry_id=1]"), draft(first),
+    ])
+
+    def respond(request):
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(next(responses))}}]})
+
+    llm = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(respond))
+    try:
+        for _ in range(5):
+            with pytest.raises(LLMError):
+                generate_edition(tmp_db, app_config, llm, PromptLoader())
+            assert count_unbriefed_entries(tmp_db) == 2
+        result = generate_edition(tmp_db, app_config, llm, PromptLoader())
+        assert result["edition"]["groups"][0]["items"][0]["title"] == "Issue #123"
+    finally:
+        llm.close()
+
+
+def test_competing_edition_commits_only_once(tmp_db, app_config):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    eid = _seed_entry(tmp_db, uid="a", title="First", body="A", url="https://a.test")
+    barrier = Barrier(2)
+
+    class Editor:
+        def complete_json(self, task_name, schema_cls, **kwargs):
+            if task_name == "editorial_select":
+                barrier.wait(timeout=5)
+                return schema_cls(stories=[{"theme": "主题", "entry_ids": [eid]}]), False
+            item = {"title": "新闻", "summary": "新闻摘要。", "entry_ids": [eid]}
+            return schema_cls(groups=[{"theme": "主题", "items": [item]}]), False
+
+    def generate():
+        try:
+            return generate_edition(tmp_db, app_config, Editor(), PromptLoader())["status"]
+        except LLMError as exc:
+            assert "候选文章已变更" in str(exc)
+            return "conflict"
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(generate) for _ in range(2)]
+        assert sorted(f.result() for f in futures) == ["conflict", "ready"]
+    with tmp_db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM editions").fetchone()[0] == 1
+
+
+def test_stale_translation_preserves_refreshed_text_and_index(tmp_db, app_config, monkeypatch):
+    from hansbrief.fulltext import refresh_entry_fulltext
+
+    eid = _seed_entry(tmp_db, uid="a", title="First", body="Teaser", url="https://a.test")
+    monkeypatch.setattr("hansbrief.fulltext.fetch_fulltext", lambda *a, **kw: ("<p>Newbody</p>", "Newbody"))
+
+    class Translator:
+        def complete_text(self, task_name, **kwargs):
+            if task_name == "translate_content":
+                refresh_entry_fulltext(tmp_db, eid)
+            return "旧译文", False
+
+    with pytest.raises(LLMError, match="文章已更新"):
+        translate_entry_full(tmp_db, app_config, Translator(), PromptLoader(), eid)
+    with tmp_db.read() as conn:
+        assert conn.execute("SELECT zh_full_translation FROM entries").fetchone()[0] == ""
+    assert len(tmp_db.search("Newbody")) == 1
+    assert not tmp_db.search("Teaser")
+
+
+def test_interrupted_stream_is_not_cached(tmp_db, app_config):
+    chunk = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+
+    def respond(request):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=chunk)
+
+    llm = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(respond))
+    try:
+        with pytest.raises(LLMError, match="提前结束"):
+            llm.complete_text(task_name="translate_content", system_prompt="s", user_prompt="u", prompt_version="1")
+        with tmp_db.read() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM llm_cache").fetchone()[0] == 0
+    finally:
+        llm.close()
+
+
+def test_batched_coverage_and_atomic_retry(tmp_db, app_config):
+    ids = {
+        _seed_entry(tmp_db, uid=str(i), title=f"更新 {i}", body="共同开头" * 100 + str(i), url=f"https://a.test/{i}")
+        for i in range(97)
+    }
+    selects, writes = [], []
+
+    def respond(request):
+        system, user = [m["content"] for m in json.loads(request.content)["messages"]]
+        if "第一阶段" in system:
+            batch = list(map(int, re.findall(r"^\[#(\d+) \|", user, re.M)))
+            selects.append(len(batch))
+            data = {"stories": [
+                {"theme": "更新", "depth": "deep", "priority": 100 - i, "entry_ids": [i]}
+                for i in batch[::2]
+            ]}
+        else:
+            batch = list(map(int, re.findall(r"^--- 文章 \[entry_id=(\d+)", user, re.M)))
+            writes.append(len(batch))
+            if len(writes) == 7:
+                return httpx.Response(401)
+            items = [{"title": f"更新 {i}", "summary": "已发布。", "entry_ids": [i]} for i in batch]
+            data = {"groups": [{"theme": "更新", "items": items}]}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(data)}}]})
+
+    llm = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(respond))
+    try:
+        with pytest.raises(LLMError):
+            generate_edition(tmp_db, app_config, llm, PromptLoader())
+        assert count_unbriefed_entries(tmp_db) == 97
+        result = generate_edition(tmp_db, app_config, llm, PromptLoader())
+    finally:
+        llm.close()
+    assert selects == [80, 17]
+    assert writes == [16] * 6 + [1, 1]
+    assert result["edition"]["edition_no"] == 1
+    [group] = result["edition"]["groups"]
+    items = group["items"]
+    assert {item["primary_entry_id"] for item in items} == ids
+    assert {item["primary_entry_id"] for item in items if item["depth"] == "deep"} == {1, 3, 5, 7}
+    assert sum(item["depth"] == "pulse" for item in items) == 93
+    assert count_unbriefed_entries(tmp_db) == 0
+
+
+def test_truncated_batch_splits_without_dropping_articles(tmp_db, app_config):
+    for i in range(2):
+        _seed_entry(tmp_db, uid=str(i), title=str(i), body="更新", url=f"https://example.org/{i}")
+
+    def respond(request):
+        system, user = [m["content"] for m in json.loads(request.content)["messages"]]
+        if "第一阶段" in system:
+            data = {"stories": []}
+        else:
+            ids = re.findall(r"^--- 文章 \[entry_id=(\d+)", user, re.M)
+            if len(ids) > 1:
+                return httpx.Response(200, json={"choices": [{"finish_reason": "length", "message": {"content": "{"}}]})
+            assert "depth=pulse" in user
+            item = {"title": ids[0], "summary": "已更新。", "entry_ids": [int(ids[0])]}
+            data = {"groups": [{"theme": "更新", "items": [item]}]}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(data)}}]})
+
+    llm = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(respond))
+    try:
+        result = generate_edition(tmp_db, app_config, llm, PromptLoader())
+        assert result["edition"]["item_count"] == 2
+    finally:
+        llm.close()
+
+
+def test_single_long_paragraph_splits_repeatedly(tmp_db, app_config):
+    eid = _seed_entry(tmp_db, uid="long", title="长文", body="x" * 18000, url="https://example.org")
+
+    def respond(request):
+        body = json.loads(request.content)["messages"][1]["content"]
+        if len(body) > 5000:
+            return httpx.Response(400, json={"error": "maximum context length exceeded"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": body}}]})
+
+    llm = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(respond))
+    try:
+        result = translate_entry_full(tmp_db, app_config, llm, PromptLoader(), eid)
+        assert result["safe_translation_html"].count("x") == 18000
+    finally:
+        llm.close()

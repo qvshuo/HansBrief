@@ -1,20 +1,20 @@
 {% macro feed_source_links(sources, feed_titles) %}
-{% set ns = namespace(seen=[], pairs=[]) %}
-{% for src in sources or [] %}
-  {% set ft = (src.feed_title or "RSS") %}
-  {% if ft not in ns.seen %}
-    {% set ns.seen = ns.seen + [ft] %}
-    {% set ns.pairs = ns.pairs + [(src.feed_id, ft)] %}
-  {% endif %}
-{% endfor %}
-{% if ns.pairs %}
-<span class="hb-source-names" title="{{ ns.seen | join(' · ') }}">
-  {%- for fid, ft in ns.pairs -%}
+<span class="hb-source-names" title="{{ feed_titles | join(' · ') }}">
+  {%- for src in sources | unique(attribute="feed_id") -%}
     {%- if not loop.first %} · {% endif -%}
-    {%- if fid %}<a href="/entries?feed_id={{ fid }}" class="hb-source-link">{{ ft }}</a>{% else %}{{ ft }}{% endif -%}
+    {%- if not src.unavailable %}<a href="/entries?feed_id={{ src.feed_id }}" class="hb-source-link">{{ src.feed_title }}</a>{% else %}{{ src.feed_title }}{% endif -%}
   {%- endfor -%}
 </span>
-{% elif feed_titles %}
-<span class="hb-source-names" title="{{ feed_titles | join(' · ') }}">{{ feed_titles | join(' · ') }}</span>
-{% endif %}
+{% endmacro %}
+
+{% macro timeline_node(src, is_multi_feed, latest=false) %}
+<div class="hb-mini-timeline-node {% if latest %}is-latest{% endif %}">
+  <span class="hb-tabular">{{ src.published_at | local_dt }}</span>
+  {% if is_multi_feed %}<span>{% if src.feed_id and not src.unavailable %}<a href="/entries?feed_id={{ src.feed_id }}" class="hb-source-link">{{ src.feed_title }}</a>{% else %}{{ src.feed_title }}{% endif %}</span>{% endif %}
+  {% if src.url %}
+  <a href="{{ src.url }}" target="_blank" rel="noopener noreferrer">{{ src.title }} ↗</a>
+  {% else %}
+  <span>{{ src.title }}</span>
+  {% endif %}
+</div>
 {% endmacro %}

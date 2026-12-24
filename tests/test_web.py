@@ -49,6 +49,21 @@ def _seed_web_db(db_path: Path) -> tuple[int, int, int]:
             """
         )
         eid2 = int(cur2.lastrowid)
+        conn.executemany(
+            "INSERT INTO feeds (feed_id, feed_url, title, created_at, last_seen_at) VALUES (?, ?, ?, '2026-12-22', '2026-12-22')",
+            [(2, "https://a.test/rss", "Feed Alpha"), (3, "https://b.test/rss", "Feed Beta")],
+        )
+        sources = []
+        for feed_id, name, title, hour in [(2, "Alpha", "A1", 4), (3, "Beta", "B1", 3), (2, "Alpha", "A2", 2), (3, "Beta", "B2", 1)]:
+            url = f"https://{name[0].lower()}.test/{title[-1]}"
+            published = f"2026-12-22T{hour:02d}:00:00Z"
+            cur = conn.execute(
+                """INSERT INTO entries (feed_id, entry_uid, feed_title, url, raw_title, published_at, fetched_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (feed_id, title, f"Feed {name}", url, title, published, published),
+            )
+            sources.append(dict(entry_id=cur.lastrowid, feed_id=feed_id, feed_title=f"Feed {name}",
+                                title=title, url=url, published_at=published))
         snap = {
             "edition_no": 1,
             "title": "内核安全修复",
@@ -94,8 +109,8 @@ def _seed_web_db(db_path: Path) -> tuple[int, int, int]:
                             ],
                         },
                         {
-                            "primary_entry_id": eid2,
-                            "depth": "standard",
+                            "primary_entry_id": sources[0]["entry_id"],
+                            "depth": "pulse",
                             "title": "多源追踪：组件发布与后续评测",
                             "summary": "Feed Alpha 与 Feed Beta 先后跟进报道。",
                             "delta_note": "",
@@ -108,12 +123,7 @@ def _seed_web_db(db_path: Path) -> tuple[int, int, int]:
                             "feed_titles": ["Feed Alpha", "Feed Beta"],
                             "distinct_feed_count": 2,
                             "article_count": 4,
-                            "sources": [
-                                {"entry_id": eid2, "feed_id": 2, "feed_title": "Feed Alpha", "title": "A1", "url": "https://a.test/1", "published_at": "2026-12-22T04:00:00Z"},
-                                {"entry_id": eid2, "feed_id": 3, "feed_title": "Feed Beta", "title": "B1", "url": "https://b.test/1", "published_at": "2026-12-22T03:00:00Z"},
-                                {"entry_id": eid2, "feed_id": 2, "feed_title": "Feed Alpha", "title": "A2", "url": "https://a.test/2", "published_at": "2026-12-22T02:00:00Z"},
-                                {"entry_id": eid2, "feed_id": 3, "feed_title": "Feed Beta", "title": "B2", "url": "https://b.test/2", "published_at": "2026-12-22T01:00:00Z"},
-                            ],
+                            "sources": sources,
                         },
                     ],
                 }
@@ -127,7 +137,7 @@ def _seed_web_db(db_path: Path) -> tuple[int, int, int]:
             (json_dumps(snap),),
         )
         ed1_id = int(ecur.lastrowid)
-        conn.execute("UPDATE entries SET briefed_edition_id = ?, status = 'briefed' WHERE id = ?", (ed1_id, eid))
+        conn.execute("UPDATE entries SET briefed_edition_id = ?, status = 'briefed'", (ed1_id,))
         db.upsert_search_doc(conn, "entry", eid, "内核高危漏洞修复 Kernel Patch Advisory", "CVE-2026-9999 漏洞修复", "Security Feed")
         db.upsert_search_doc(conn, "edition", ed1_id, "第 1 期 内核安全修复", "CVE-2026-9999 漏洞修复 Linux 内核发布关键安全补丁", "2026-12-22")
     db.close()
@@ -143,7 +153,9 @@ def test_edition_home_search_and_status(tmp_path: Path, tmp_config_path: Path) -
         st = client.get("/api/status").json()
         assert st["ok"] is True and st["job"] == "" and "step" in st and "stage" in st
 
-        app.state.scheduler._try_start(job="sync", state="syncing", step="sync", stage="刷新订阅…")
+        app.state.scheduler._try_start("sync")
+        conflict = client.post("/api/editions/generate", json={})
+        assert conflict.status_code == 409 and conflict.json()["job"] == "sync"
         home_during_sync = client.get("/")
         assert home_during_sync.status_code == 200
         assert 'data-busy="false"' in home_during_sync.text
@@ -151,13 +163,13 @@ def test_edition_home_search_and_status(tmp_path: Path, tmp_config_path: Path) -
         home_after_sync_err = client.get("/")
         assert 'data-last-error=""' in home_after_sync_err.text
 
-        app.state.scheduler._try_start(job="edition", state="editing", step="select", stage="精选内容…")
+        app.state.scheduler._try_start("edition")
         home_during_ed = client.get("/")
         assert 'id="hb-edition-head"' in home_during_ed.text
         assert 'data-busy="true"' in home_during_ed.text
         assert 'class="hb-edition-progress"' in home_during_ed.text
         assert 'class="hb-progress-label"' in home_during_ed.text
-        assert "精选内容…" in home_during_ed.text
+        assert "整理稿件…" in home_during_ed.text
         assert "hb-progress-strip" not in home_during_ed.text
 
         app.state.scheduler._fail(last_error="更新失败", last_result="edition_error")
@@ -193,15 +205,15 @@ def test_entries_and_entry_detail_tabs(tmp_path: Path, tmp_config_path: Path) ->
     with TestClient(app) as client:
         ent_r = client.get("/entries")
         assert ent_r.status_code == 200
-        assert "共 2 篇" in ent_r.text
-        assert "自上次生成日报后新增 1 篇" in ent_r.text
+        assert "共 6 篇" in ent_r.text
+        assert "待编 0 篇" in ent_r.text
         assert ent_r.text.index("内核补丁跟进") < ent_r.text.index("内核高危漏洞修复")
         assert client.get("/entries", params={"feed_id": 9999}).status_code == 404
 
         er = client.get(f"/entries/{eid}")
         assert er.status_code == 200
         tabs_nav = er.text.split('id="entry-view-tabs"', 1)[1].split("</nav>", 1)[0]
-        assert tabs_nav.index(">摘要<") < tabs_nav.index(">译文<") < tabs_nav.index(">原文 (2)<")
+        assert tabs_nav.index(">摘要<") < tabs_nav.index(">译文<") < tabs_nav.index(">原文（2）<")
         summary_panel = er.text.split('id="entry-panel-summary"', 1)[1].split('id="entry-panel-original"', 1)[0]
         assert 'href="https://sec.example/cve-followup" target="_blank" rel="noopener noreferrer"' in summary_panel
         orig_panel = er.text.split('id="entry-panel-original"', 1)[1].split('id="entry-panel-translation"', 1)[0]
@@ -256,7 +268,7 @@ def test_feeds_crud_opml_and_table_layout(tmp_path: Path, tmp_config_path: Path)
     with TestClient(app) as client:
         fr = client.get("/feeds")
         assert fr.status_code == 200
-        assert "共 1 个" in fr.text
+        assert "共 3 个" in fr.text
         assert "data-label=" not in fr.text
 
         cr = client.post("/api/feeds", json={"url": "https://blog.example/rss.xml", "auto_discover": False})
@@ -316,6 +328,15 @@ def test_settings_validation_timezone_and_empty_state(tmp_path: Path, tmp_config
         assert "2026年12月21日 19:00" in client.get("/entries").text
         assert "2026年12月21日 周一" in client.get("/").text
 
+        changed = {"base_url": "https://other.invalid/v1", "model": "other"}
+        assert client.post("/api/test/llm", json=changed).status_code == 400
+        refused = client.post("/api/settings", json={
+            "general": changed, "translate": {}, "excludes": [],
+            "schedule_time": "09:30", "timezone": "Asia/Shanghai",
+        })
+        assert refused.status_code == 400 and "重新填写" in refused.json()["error"]
+        assert load_config(tmp_config_path).llm.general.base_url == "https://api.openai.com/v1"
+
         bad_tz = client.post(
             "/api/settings",
             json={
@@ -372,7 +393,29 @@ def test_older_than_120_edition_stays_in_selector(tmp_path: Path, tmp_config_pat
 
     app = create_app(db_path=db_path, config_path=tmp_config_path, start_scheduler=False)
     with TestClient(app) as client:
+        assert 'href="/editions/5"' in client.get("/editions/6").text
         r = client.get("/editions/1")
         assert r.status_code == 200
         assert '<span class="hb-issue-no">第 1 期 · </span>2026年12月22日' in r.text
         assert 'href="/editions/2"' in r.text
+
+
+def test_edition_links_survive_deleted_sources(tmp_path):
+    path = tmp_path / "web.db"
+    primary, other, _ = _seed_web_db(path)
+    app = create_app(db_path=path, config_path=tmp_path / "config.json", start_scheduler=False)
+    with TestClient(app) as client:
+        with app.state.db.transaction() as conn:
+            conn.execute("DELETE FROM entries WHERE id = ?", (primary,))
+        home = client.get("/").text
+        assert f'href="/entries/{primary}"' not in home
+        assert f'href="/entries/{other}"' in home
+        assert client.delete("/api/feeds/1").status_code == 200
+        home = client.get("/").text
+        assert f'href="/entries/{other}"' not in home and 'href="/entries?feed_id=1"' not in home
+        assert client.delete("/api/feeds/2").status_code == 200
+        detail = client.get("/entries/4")
+        assert detail.status_code == 200
+        assert "Feed Alpha" in detail.text and 'href="/entries?feed_id=2"' not in detail.text
+        assert 'href="/entries?feed_id=3"' in detail.text
+        assert 'href="https://sec.example/cve"' in home

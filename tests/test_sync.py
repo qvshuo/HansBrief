@@ -34,11 +34,10 @@ def test_initial_cold_start_dedup_and_idempotency(tmp_db: Database) -> None:
         tmp_db,
         now=now,
         transport=transport,
-        max_entries_initial=2,
         initial_lookback_hours=48,
     )
-    assert res1.inserted == 2
-    assert res1.seeded_skipped == 2
+    assert res1.inserted == 3
+    assert res1.seeded_skipped == 1
     with tmp_db.read() as conn:
         pool_cnt = conn.execute(
             "SELECT COUNT(*) AS c FROM entries WHERE status = 'inbox'"
@@ -50,9 +49,9 @@ def test_initial_cold_start_dedup_and_idempotency(tmp_db: Database) -> None:
         zh_row = conn.execute(
             "SELECT language, zh_full_translation FROM entries WHERE entry_uid = '1'"
         ).fetchone()
-    assert pool_cnt == 2
-    assert entry_cnt == 2
-    assert seen_uids == {"3", "4"}
+    assert pool_cnt == 3
+    assert entry_cnt == 3
+    assert seen_uids == {"4"}
     assert zh_row["language"] == "zh" and zh_row["zh_full_translation"] == ""
 
     res2 = sync_feeds(
@@ -60,7 +59,6 @@ def test_initial_cold_start_dedup_and_idempotency(tmp_db: Database) -> None:
         force=True,
         now=now,
         transport=transport,
-        max_entries_initial=2,
         initial_lookback_hours=48,
     )
     assert res2.inserted == 0
@@ -257,120 +255,6 @@ def test_single_flight_translate_and_atomic_update_config(
     assert before.editorial.excludes == []
     assert after.editorial.excludes == ["推广内容"]
     assert load_config(cfg_path).editorial.excludes == ["推广内容"]
-
-
-def test_legacy_v5_database_migration(tmp_path) -> None:
-    import sqlite3
-
-    db_path = tmp_path / "legacy.db"
-    conn = sqlite3.connect(str(db_path))
-    conn.executescript(
-        """
-        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
-        INSERT INTO schema_migrations VALUES (5, '2026-12-20T00:00:00Z');
-        CREATE TABLE sync_state (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            last_sync_at TEXT,
-            last_feeds_checked INTEGER NOT NULL DEFAULT 0,
-            last_feeds_failed INTEGER NOT NULL DEFAULT 0,
-            last_inserted INTEGER NOT NULL DEFAULT 0,
-            last_error TEXT NOT NULL DEFAULT '',
-            updated_at TEXT NOT NULL
-        );
-        INSERT INTO sync_state VALUES (1, '2026-12-22T01:00:00Z', 1, 0, 3, '', '2026-12-22T01:00:00Z');
-        CREATE TABLE feeds (
-            feed_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            feed_url TEXT NOT NULL UNIQUE,
-            title TEXT NOT NULL DEFAULT '',
-            site_url TEXT NOT NULL DEFAULT '',
-            category TEXT NOT NULL DEFAULT '',
-            description TEXT NOT NULL DEFAULT '',
-            fetch_fulltext INTEGER NOT NULL DEFAULT 0,
-            enabled INTEGER NOT NULL DEFAULT 1,
-            etag TEXT NOT NULL DEFAULT '',
-            last_modified TEXT NOT NULL DEFAULT '',
-            last_checked_at TEXT,
-            next_check_at TEXT,
-            consecutive_errors INTEGER NOT NULL DEFAULT 0,
-            last_error TEXT NOT NULL DEFAULT '',
-            total_entries INTEGER NOT NULL DEFAULT 0,
-            selected_entries INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            last_seen_at TEXT NOT NULL
-        );
-        INSERT INTO feeds (feed_id, feed_url, title, category, total_entries, selected_entries, created_at, last_seen_at)
-        VALUES (1, 'https://legacy.example/rss', 'Legacy', 'Tech', 2, 1, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z');
-        CREATE TABLE editions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            edition_no INTEGER NOT NULL UNIQUE,
-            published_date TEXT NOT NULL,
-            title TEXT NOT NULL DEFAULT '',
-            lead TEXT NOT NULL DEFAULT '',
-            snapshot_json TEXT NOT NULL,
-            item_count INTEGER NOT NULL DEFAULT 0,
-            estimated_minutes INTEGER NOT NULL DEFAULT 0,
-            pool_count INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        );
-        INSERT INTO editions VALUES (1, 1, '2026-12-22', '旧期日报', '导语', '{}', 1, 1, 2, '2026-12-22T00:00:00Z');
-        CREATE TABLE entries (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            feed_id INTEGER NOT NULL REFERENCES feeds(feed_id) ON DELETE CASCADE,
-            entry_uid TEXT NOT NULL,
-            feed_title TEXT NOT NULL DEFAULT '',
-            feed_site_url TEXT NOT NULL DEFAULT '',
-            author TEXT NOT NULL DEFAULT '',
-            url TEXT NOT NULL DEFAULT '',
-            canonical_url TEXT NOT NULL DEFAULT '',
-            raw_title TEXT NOT NULL DEFAULT '',
-            raw_content_html TEXT NOT NULL DEFAULT '',
-            plain_text TEXT NOT NULL DEFAULT '',
-            content_hash TEXT NOT NULL DEFAULT '',
-            language TEXT NOT NULL DEFAULT 'unknown',
-            fulltext_status TEXT NOT NULL DEFAULT 'none',
-            fulltext_fetched_at TEXT,
-            zh_title TEXT NOT NULL DEFAULT '',
-            zh_full_translation TEXT NOT NULL DEFAULT '',
-            zh_full_translation_source TEXT NOT NULL DEFAULT '',
-            briefed_edition_id INTEGER REFERENCES editions(id) ON DELETE SET NULL,
-            discarded INTEGER NOT NULL DEFAULT 0,
-            published_at TEXT NOT NULL,
-            fetched_at TEXT NOT NULL,
-            raw_meta_json TEXT NOT NULL DEFAULT '{}',
-            UNIQUE(feed_id, entry_uid)
-        );
-        CREATE INDEX idx_entries_pool ON entries(briefed_edition_id, discarded, published_at DESC);
-        INSERT INTO entries (feed_id, entry_uid, raw_title, briefed_edition_id, discarded, published_at, fetched_at, raw_meta_json)
-        VALUES
-            (1, 'u-briefed', 'Briefed', 1, 0, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z', '{}'),
-            (1, 'u-archived', 'Archived', NULL, 1, '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z', '{}'),
-            (1, 'u-inbox', 'Inbox', NULL, 0, '2026-12-22T02:00:00Z', '2026-12-22T02:00:00Z', '{}'),
-            (1, 'u-skip', 'Skipped Dup', NULL, 1, '2026-12-22T01:00:00Z', '2026-12-22T01:00:00Z', '{"skip_reason": "dup"}');
-        CREATE VIRTUAL TABLE search_index USING fts5(doc_type UNINDEXED, doc_id UNINDEXED, title_tokens, body_tokens, meta_tokens, tokenize='unicode61');
-        """
-    )
-    conn.commit()
-    conn.close()
-
-    db = Database(db_path)
-    db.initialize()
-    with db.read() as c:
-        tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        assert "schema_migrations" not in tables
-        assert "seen_uids" in tables
-        statuses = {r["entry_uid"]: r["status"] for r in c.execute("SELECT entry_uid, status FROM entries").fetchall()}
-        assert statuses == {"u-briefed": "briefed", "u-archived": "archived", "u-inbox": "inbox"}
-        seen = {r["entry_uid"] for r in c.execute("SELECT entry_uid FROM seen_uids").fetchall()}
-        assert seen == {"u-skip"}
-        feed_cols = {r["name"] for r in c.execute("PRAGMA table_info(feeds)").fetchall()}
-        assert not ({"category", "total_entries", "selected_entries"} & feed_cols)
-        ed_cols = {r["name"] for r in c.execute("PRAGMA table_info(editions)").fetchall()}
-        assert "published_date" not in ed_cols
-        sync_cols = {r["name"] for r in c.execute("PRAGMA table_info(sync_state)").fetchall()}
-        assert sync_cols == {"id", "last_sync_at"}
-        assert c.execute("SELECT last_sync_at FROM sync_state WHERE id = 1").fetchone()[0] == "2026-12-22T01:00:00Z"
-        assert c.execute("PRAGMA user_version").fetchone()[0] == 1
-    db.close()
 
 
 def test_translate_concurrency_policy_parallel_chunks_and_prompt_cache(
@@ -571,7 +455,7 @@ def test_update_feed_rename_reindexes_fts(tmp_db: Database) -> None:
             (feed["feed_id"],),
         )
         eid = int(cur.lastrowid)
-        tmp_db.index_entry(conn, eid, is_new=True)
+        tmp_db.index_entry(conn, eid)
 
     assert len(tmp_db.search("Old Name", doc_type="entry")) == 1
     update_feed(tmp_db, feed["feed_id"], title="New Brand")
@@ -579,7 +463,7 @@ def test_update_feed_rename_reindexes_fts(tmp_db: Database) -> None:
     assert [int(r["doc_id"]) for r in tmp_db.search("New Brand", doc_type="entry")] == [eid]
 
 
-def test_scheduler_job_kind_backoff_and_translator_no_starvation(
+def test_scheduler_job_status_and_translator_no_starvation(
     tmp_db: Database, tmp_config_path, app_config: AppConfig
 ) -> None:
     import asyncio
@@ -587,7 +471,7 @@ def test_scheduler_job_kind_backoff_and_translator_no_starvation(
     from hansbrief.scheduler import EditorialScheduler
 
     sched = EditorialScheduler(tmp_db, tmp_config_path)
-    assert sched._try_start(job="sync", state="syncing", step="sync", stage="刷新订阅…")
+    assert sched._try_start("sync")
     assert sched.get_status(app_config)["job"] == "sync"
     sched._finish(last_result="synced")
     assert sched.get_status(app_config)["last_result"] == "synced"
@@ -618,7 +502,7 @@ def test_scheduler_job_kind_backoff_and_translator_no_starvation(
             )
 
     with patch("hansbrief.scheduler.generate_edition", side_effect=RuntimeError("boom")):
-        res = sched._run_edition_sync(False)
+        res = sched._run_edition(False)
     assert res == {"status": "error"}
     st = sched.get_status(app_config)
     assert st["last_result"] == "edition_error"
@@ -626,7 +510,7 @@ def test_scheduler_job_kind_backoff_and_translator_no_starvation(
 
     seen_ids: list[int] = []
 
-    def fake_translate(entry_id: int, _cfg: AppConfig, _llm: LLMClient) -> dict:
+    def fake_translate(_db, _cfg, _llm, _prompts, entry_id: int) -> dict:
         seen_ids.append(entry_id)
         if len(seen_ids) <= 20:
             raise RuntimeError("transient")
@@ -636,9 +520,147 @@ def test_scheduler_job_kind_backoff_and_translator_no_starvation(
     async def run_translator() -> None:
         sched._stop_event = asyncio.Event()
         sched._translate_wakeup = asyncio.Event()
-        with patch.object(sched, "_translate_one", side_effect=fake_translate):
+        with patch("hansbrief.scheduler.translate_entry_full", side_effect=fake_translate):
             await sched._translate_loop()
 
     asyncio.run(run_translator())
     assert len(seen_ids) == 21
     assert len(set(seen_ids)) == 21
+
+
+def test_failed_ingest_is_isolated_and_retry_keeps_recent_articles(tmp_db, monkeypatch):
+    from hansbrief import sync
+
+    bad = add_feed(tmp_db, feed_url="https://bad.example/rss")
+    add_feed(tmp_db, feed_url="https://good.example/rss")
+
+    def feed(request):
+        name = request.url.host
+        items = [{"id": str(i), "title": f"{name} {i}"} for i in range(12)]
+        return httpx.Response(200, json={"title": name, "items": items})
+
+    ingest = sync._ingest_feed_entries
+
+    def fail_one(db, row, *args, **kwargs):
+        if row["feed_id"] == bad["feed_id"]:
+            raise ValueError("invalid content")
+        return ingest(db, row, *args, **kwargs)
+
+    transport = httpx.MockTransport(feed)
+    with monkeypatch.context() as m:
+        m.setattr(sync, "_ingest_feed_entries", fail_one)
+        result = sync_feeds(tmp_db, transport=transport)
+    assert (result.feeds_failed, result.feeds_succeeded, result.inserted) == (1, 1, 12)
+    retry = sync_feeds(tmp_db, transport=transport, force=True)
+    assert retry.inserted == 12 and retry.seeded_skipped == 0
+
+
+def test_search_migration_preserves_overlapping_document_ids(tmp_db):
+    with tmp_db.transaction() as conn:
+        conn.execute("PRAGMA user_version = 1")
+        conn.execute("INSERT INTO search_index VALUES ('edition', '1', 'history', '', '')")
+        conn.execute("INSERT INTO search_index VALUES ('entry', '1', 'before', '', '')")
+    tmp_db.initialize()
+    with tmp_db.transaction() as conn:
+        tmp_db.upsert_search_doc(conn, "entry", 1, "after", "")
+        rows = conn.execute("SELECT rowid, title_tokens FROM search_index ORDER BY rowid").fetchall()
+    assert [tuple(row) for row in rows] == [(-1, "history"), (1, "after")]
+
+
+def test_routine_sync_preserves_model_backoff(tmp_db, tmp_config_path):
+    from hansbrief.scheduler import EditorialScheduler
+
+    scheduler = EditorialScheduler(tmp_db, tmp_config_path)
+    scheduler._edition_retry_after = 5000
+    scheduler._edition_fail_count = 3
+    scheduler._translate_retry_after[1] = 900
+    scheduler._run_sync(False)
+    assert scheduler._edition_retry_after == 5000
+    assert scheduler._edition_fail_count == 3
+    assert scheduler._translate_retry_after == {1: 900}
+    scheduler.notify_translate(models_changed=True)
+    assert scheduler._edition_retry_after == scheduler._edition_fail_count == 0
+    assert not scheduler._translate_retry_after
+
+
+def test_general_requests_are_serial_across_clients(tmp_db, app_config):
+    from concurrent.futures import ThreadPoolExecutor
+
+    start = threading.Barrier(2)
+    active = threading.Lock()
+
+    def respond(request):
+        assert active.acquire(blocking=False)
+        try:
+            time.sleep(0.05)
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        finally:
+            active.release()
+
+    def run(task):
+        client = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(respond))
+        try:
+            start.wait(timeout=5)
+            if task == "general":
+                client.test_profile(task)
+            else:
+                client.complete_text(task_name=task, system_prompt="s", user_prompt="u", prompt_version="1")
+        finally:
+            client.close()
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(run, ["general", "translate_content"]))
+
+
+def test_feed_edit_during_refresh(tmp_db):
+    from hansbrief.sync import update_feed
+
+    fid = add_feed(tmp_db, feed_url="https://old.test/rss")["feed_id"]
+
+    def respond(request):
+        update_feed(tmp_db, fid, title="新名称", feed_url="https://new.test/rss")
+        return httpx.Response(200, headers={"etag": "old"}, json={
+            "title": "旧订阅", "items": [{"id": "1", "title": "旧文章"}],
+        })
+
+    assert sync_feeds(tmp_db, transport=httpx.MockTransport(respond)).inserted == 0
+    with tmp_db.read() as conn:
+        row = conn.execute("SELECT title, etag, last_checked_at FROM feeds").fetchone()
+        assert tuple(row) == ("新名称", "", None)
+
+    def rename(request):
+        update_feed(tmp_db, fid, title="再次改名")
+        return httpx.Response(200, json={"title": "原名称", "items": [{"id": "1", "title": "新文章"}]})
+
+    assert sync_feeds(tmp_db, transport=httpx.MockTransport(rename)).inserted == 1
+    with tmp_db.read() as conn:
+        assert conn.execute("SELECT feed_title FROM entries").fetchone()[0] == "再次改名"
+
+
+def test_fulltext_limit_across_feeds(tmp_db):
+    from hansbrief.config import FULLTEXT_CONCURRENCY
+
+    for i in range(3):
+        add_feed(tmp_db, feed_url=f"https://example.org/{i}", fetch_fulltext=True)
+
+    def feed(request):
+        items = [dict(id=str(n), title=str(n), url=f"{request.url}/{n}") for n in range(4)]
+        return httpx.Response(200, json={"title": "Feed", "items": items})
+
+    active = peak = calls = 0
+    lock = threading.Lock()
+
+    def article(request):
+        nonlocal active, peak, calls
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            calls += 1
+        time.sleep(0.03)
+        with lock:
+            active -= 1
+        return httpx.Response(200, text="<p>Article body</p>")
+
+    sync_feeds(tmp_db, transport=httpx.MockTransport(feed), fulltext_transport=httpx.MockTransport(article))
+    assert calls == 12
+    assert 1 < peak <= FULLTEXT_CONCURRENCY

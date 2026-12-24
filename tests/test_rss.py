@@ -16,6 +16,8 @@ def test_normalize_percent_encoded_idn() -> None:
     assert normalize_http_url("https://example.com:443/feed") == "https://example.com/feed"
     assert normalize_http_url("http://rsshub:1200/test") == "http://rsshub:1200/test"
 
+    with pytest.raises(ValueError, match="端口"):
+        normalize_http_url("https://example.com:bad")
     with pytest.raises(ValueError):
         normalize_http_url("javascript:alert(1)")
     with pytest.raises(ValueError):
@@ -134,3 +136,29 @@ def test_fetch_conditional_304_max_bytes_and_autodiscover() -> None:
     assert discovered[0].feed_type == "rss"
     assert discovered[1].url == "https://example.test/atom.xml"
     assert discovered[1].feed_type == "atom"
+
+
+def test_html_is_not_an_empty_feed():
+    url = "https://example.org/rss"
+    with pytest.raises(FeedFetchError):
+        parse_feed_bytes(b"<html><title>Login</title><body>Log in</body></html>", feed_url=url)
+    empty = b'<rss version="2.0"><channel><title>Empty</title></channel></rss>'
+    assert parse_feed_bytes(empty, feed_url=url).entries == []
+
+
+def test_undated_title_only_uid_is_stable():
+    rss = b'<rss version="2.0"><channel><item><title>A</title></item></channel></rss>'
+    first, second = [
+        parse_feed_bytes(rss, feed_url="https://example.org/rss", now=datetime(2026, 1, day, tzinfo=timezone.utc)).entries[0]
+        for day in (1, 2)
+    ]
+    assert first.published_at != second.published_at
+    assert first.entry_uid == second.entry_uid
+
+
+def test_sanitized_blocks_preserve_boundaries_and_literal_markup():
+    from hansbrief.text_utils import html_to_text, sanitize_html, split_html_blocks
+
+    safe = sanitize_html("<div>First</div><section>Second</section>")
+    assert html_to_text(safe).split() == ["First", "Second"]
+    assert split_html_blocks("&lt;a&gt;<p>B</p>&lt;c&gt;") == ["&lt;a&gt;", "<p>B</p>", "&lt;c&gt;"]
