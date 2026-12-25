@@ -452,7 +452,8 @@ def test_typography_assets_and_invariants(tmp_path: Path, tmp_config_path: Path)
             "text-autospace: normal",
             "text-wrap: balance",
             "text-wrap: pretty",
-            "40ic",
+            "--hb-measure: 48rem",
+            "overflow-wrap: anywhere",
             ".hb-edition-page",
             ".hb-page-single",
         ):

@@ -40,9 +40,9 @@
       <tbody>
         {% for f in feeds %}
         <tr data-feed-row="{{ f.feed_id }}" data-enabled="{{ 'true' if f.enabled else 'false' }}">
-          <td class="hb-cell-wrap hb-break">
+          <td class="hb-cell-wrap">
             <div class="hb-stack-1">
-              <div class="hb-feed-name hb-row hb-row-tight">
+              <div class="hb-feed-name">
                 <a href="/entries?feed_id={{ f.feed_id }}" class="hb-source-link">{{ f.title or f.feed_url }}</a>
                 {% if f.site_url %}
                 <a href="{{ f.site_url }}" target="_blank" rel="noopener noreferrer" class="hb-muted hb-caption hb-source-link" aria-label="打开 {{ f.title or f.feed_url }} 网站">↗</a>
