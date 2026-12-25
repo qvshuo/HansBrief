@@ -190,18 +190,15 @@
             <span id="hb-opml-file-label">将 OPML 文件拖放到此处，或点击选择</span>
             <input id="opml-file-input" type="file" accept=".opml,.xml,text/xml,application/xml" class="hb-sr-only" />
           </label>
-          <div class="hb-row hb-row-end">
-            <button id="btn-import-opml-file" type="button" class="btn">导入</button>
-          </div>
         </div>
         <div role="tabpanel" id="opml-panel-paste" aria-labelledby="opml-tab-paste" hidden class="hb-panel-sm hb-stack-4">
           <textarea id="opml-xml-input" rows="6" class="textarea" placeholder="粘贴 OPML 内容"></textarea>
-          <div class="hb-row hb-row-end">
-            <button id="btn-import-opml-text" type="button" class="btn">导入</button>
-          </div>
         </div>
       </div>
     </section>
+    <footer>
+      <button id="btn-import-opml" type="button" class="btn">导入</button>
+    </footer>
     <button type="button" aria-label="关闭" data-close-dialog="hb-opml-dialog">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
     </button>

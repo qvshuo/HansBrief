@@ -8,7 +8,6 @@ from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timezone
 from itertools import batched
-from math import ceil
 from typing import Annotated, Any, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, Field, ValidationInfo, field_validator, model_validator
@@ -356,9 +355,9 @@ def generate_edition(
 
     stories: list[PlannedStory] = []
     excluded: list[Exclusion] = []
-    for index, batch in enumerate(batched(rows, select_batch_size), 1):
-        if on_progress:
-            on_progress("select", f"整理稿件（{index}/{ceil(len(rows) / select_batch_size)}）…")
+    if on_progress:
+        on_progress("select", "整理稿件中")
+    for batch in batched(rows, select_batch_size):
         for plan in _complete_batch(batch, select, 420):
             stories.extend(plan.stories)
             excluded.extend(plan.excluded)
@@ -390,7 +389,7 @@ def generate_edition(
     ]
     if fulltext_targets:
         if on_progress:
-            on_progress("write", "补充全文…")
+            on_progress("write", "补充全文中")
         refresh_fulltexts(db, fulltext_targets, transport=fulltext_transport, stop_event=stop_event)
 
     write_prompt = prompts.get("editorial_write")
@@ -415,9 +414,9 @@ def generate_edition(
         return draft
 
     drafts = []
-    for index, batch in enumerate(batched(stories, write_batch_size), 1):
-        if on_progress:
-            on_progress("write", f"撰写日报（{index}/{ceil(len(stories) / write_batch_size)}）…")
+    if on_progress:
+        on_progress("write", "撰写日报中")
+    for batch in batched(stories, write_batch_size):
         drafts.extend(_complete_batch(batch, write, 6000))
 
     groups = _hydrate_and_rank(drafts, pool, planned_depth, memory_by_id)

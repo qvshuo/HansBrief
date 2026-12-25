@@ -145,15 +145,18 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(out, ensure_ascii=False)}}]})
 
     prompts = PromptLoader()
+    stages = []
     res1 = generate_edition(
         tmp_db,
         app_config,
         LLMClient(tmp_db, app_config, transport=httpx.MockTransport(llm_ed1)),
         prompts,
         fulltext_transport=httpx.MockTransport(ft_handler),
+        on_progress=lambda step, stage: stages.append(stage),
         now=datetime(2026, 12, 22, 1, 0, tzinfo=timezone.utc),
     )
     assert res1["status"] == "ready"
+    assert stages == ["整理稿件中", "补充全文中", "撰写日报中"]
     ed1_id = res1["edition"]["id"]
     assert res1["edition"]["edition_no"] == 1
     assert res1["edition"]["groups"][0]["items"][0]["divergence"] == ""

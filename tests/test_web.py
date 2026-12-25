@@ -169,7 +169,7 @@ def test_edition_home_search_and_status(tmp_path: Path, tmp_config_path: Path) -
         assert 'data-busy="true"' in home_during_ed.text
         assert 'class="hb-edition-progress"' in home_during_ed.text
         assert 'class="hb-progress-label"' in home_during_ed.text
-        assert "整理稿件…" in home_during_ed.text
+        assert "整理稿件中" in home_during_ed.text
         assert "hb-progress-strip" not in home_during_ed.text
 
         app.state.scheduler._fail(last_error="更新失败", last_result="edition_error")

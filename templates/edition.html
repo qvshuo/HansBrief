@@ -71,7 +71,7 @@
       </div>
 
       <div class="hb-edition-action">
-        <span id="hb-progress-stage" class="hb-progress-label" role="status" aria-live="polite" {% if not edition_busy %}hidden{% endif %}>{% if edition_busy %}{{ status.stage or '刷新订阅…' }}{% endif %}</span>
+        <span id="hb-progress-stage" class="hb-progress-label" role="status" aria-live="polite" {% if not edition_busy %}hidden{% endif %}>{% if edition_busy %}{{ status.stage }}{% endif %}</span>
         <button
           type="button"
           class="btn hb-btn-refresh"

@@ -15,8 +15,8 @@
   }
   const postJSON = (url, body = {}) => requestJSON("POST", url, body);
 
-  function notify(title, category = "info") {
-    const feedback = document.querySelector("dialog[open] .hb-dialog-feedback");
+  function notify(title, category = "info", dialog = document.querySelector("dialog[open]")) {
+    const feedback = dialog?.open && dialog.querySelector(".hb-dialog-feedback");
     if (feedback) {
       feedback.classList.toggle("hb-danger", category === "error");
       feedback.textContent = title;
@@ -82,14 +82,6 @@
       const box = $("feed-discover-results");
       if (box) { box.innerHTML = ""; box.hidden = true; }
     });
-    $("hb-opml-dialog")?.addEventListener("close", () => {
-      const xml = $("opml-xml-input");
-      if (xml) xml.value = "";
-      const fi = $("opml-file-input");
-      if (fi) fi.value = "";
-      const fl = $("hb-opml-file-label");
-      if (fl) fl.textContent = "将 OPML 文件拖放到此处，或点击选择";
-    });
   }
 
   let pollingEdition = false;
@@ -115,7 +107,7 @@
     setRefreshBtn(btn, busy);
     if (stageEl) {
       stageEl.hidden = !busy;
-      if (busy) stageEl.textContent = stageText || "刷新订阅…";
+      if (busy) stageEl.textContent = stageText || "刷新订阅中";
     }
   }
 
@@ -127,7 +119,7 @@
       if (!res.ok) return;
       const st = res.data;
       if (st.state !== "idle") {
-        setEditionBusy(head, btn, stageEl, true, st.stage || "刷新订阅…");
+        setEditionBusy(head, btn, stageEl, true, st.stage);
         return;
       }
       pollingEdition = false;
@@ -175,6 +167,10 @@
     });
   }
 
+  function canReloadFeeds() {
+    return !document.querySelector("dialog[open], #btn-import-opml:disabled");
+  }
+
   function initActions() {
     document.addEventListener("click", async (e) => {
       if (!(e.target instanceof Element)) return;
@@ -192,7 +188,7 @@
       if (genBtn) {
         const head = $("hb-edition-head");
         const stageEl = $("hb-progress-stage");
-        setEditionBusy(head, genBtn, stageEl, true, "刷新订阅…");
+        setEditionBusy(head, genBtn, stageEl, true);
         const res = await postJSON("/api/editions/generate", { sync_first: true });
         if (res.ok || (res.status === 409 && res.data.job === "edition")) pollEdition(head, genBtn, stageEl);
         else { setEditionBusy(head, genBtn, stageEl, false); notify(res.data.error || "更新失败", "error"); }
@@ -229,7 +225,7 @@
           else notify("已是最新", "info");
           if (res.data.inserted || res.data.feeds_failed || syncBtn.closest("tr").querySelector(".hb-feed-error")) {
             setTimeout(() => {
-              if (!document.querySelector("dialog[open]")) location.reload();
+              if (canReloadFeeds()) location.reload();
             }, 900);
           }
         } else notify(res.data.error || "刷新失败", "error");
@@ -417,7 +413,7 @@
     const syncAllBtn = $("btn-sync-all-feeds");
     const pollSyncAll = () => pollUntilDone(1200, async () => {
       const st = await requestJSON("GET", "/api/status");
-      if (!st.ok || st.data.state !== "idle" || document.querySelector("dialog[open]")) return;
+      if (!st.ok || st.data.state !== "idle" || !canReloadFeeds()) return;
       location.reload();
       return true;
     });
@@ -436,43 +432,69 @@
         notify(res.data.error || "刷新失败", "error");
         return;
       }
-      if (res.ok && !res.data.started) { location.reload(); return; }
       pollSyncAll();
     });
 
-    const dz = $("hb-opml-dropzone"), fi = $("opml-file-input"), fl = $("hb-opml-file-label");
-    let dropped = null;
-    $("hb-opml-dialog")?.addEventListener("close", () => { dropped = null; });
-    fi?.addEventListener("change", () => { dropped = fi.files?.[0] || null; if (dropped && fl) fl.textContent = dropped.name; });
-    if (dz) {
-      ["dragenter", "dragover"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("is-dragover"); }));
-      ["dragleave", "drop"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove("is-dragover"); }));
-      dz.addEventListener("drop", (e) => { const f = e.dataTransfer?.files?.[0]; if (f) { dropped = f; if (fl) fl.textContent = f.name; } });
+    const dialog = $("hb-opml-dialog");
+    const dropzone = $("hb-opml-dropzone");
+    const fileInput = $("opml-file-input");
+    const fileLabel = $("hb-opml-file-label");
+    const placeholder = fileLabel.textContent;
+    const xmlInput = $("opml-xml-input");
+    dialog.addEventListener("close", () => {
+      xmlInput.value = "";
+      fileInput.value = "";
+      fileLabel.textContent = placeholder;
+    });
+    fileInput.addEventListener("change", () => {
+      fileLabel.textContent = fileInput.files[0]?.name || placeholder;
+    });
+    for (const event of ["dragenter", "dragover", "dragleave", "drop"]) {
+      dropzone.addEventListener(event, (e) => {
+        e.preventDefault();
+        dropzone.classList.toggle("is-dragover", event === "dragenter" || event === "dragover");
+        if (event === "drop" && e.dataTransfer.files.length) {
+          fileInput.files = e.dataTransfer.files;
+          fileLabel.textContent = fileInput.files[0].name;
+        }
+      });
     }
 
-    async function importOpml(btn, xml) {
-      const res = await withBusy(btn, "导入中…", () => postJSON("/api/feeds/opml/import", { xml }));
-      if (!res.ok) return notify(res.data.error || "导入失败", "error");
+    if (history.state?.opmlResult) {
+      const { message, invalid } = history.state.opmlResult;
+      history.replaceState(null, "");
+      if (invalid) dialog.showModal();
+      notify(message, invalid ? "error" : "success");
+    }
+
+    $("btn-import-opml").addEventListener("click", (e) => withBusy(e.currentTarget, "导入中", async () => {
+      dialog.querySelector(".hb-dialog-feedback").textContent = "";
+      let xml;
+      if ($("opml-panel-file").hidden) {
+        xml = xmlInput.value.trim();
+        if (!xml) return notify("请先粘贴 OPML 内容", "error");
+      } else {
+        const file = fileInput.files[0];
+        if (!file) return notify("请选择文件", "error");
+        try {
+          xml = (await file.text()).trim();
+        } catch {
+          return notify("无法读取文件，请重新选择", "error", dialog);
+        }
+        if (!xml) return notify("文件为空", "error", dialog);
+      }
+      const res = await postJSON("/api/feeds/opml/import", { xml });
+      if (!res.ok) return notify(res.data.error || "导入失败", "error", dialog);
       const { added, updated, skipped, invalid, errors } = res.data;
-      if (added || updated) $("hb-opml-dialog").addEventListener("close", () => location.reload(), { once: true });
       const summary = `新增 ${added}，更新 ${updated}，跳过 ${skipped}，无效 ${invalid}`;
-      notify([summary, ...errors].join("\n"), invalid ? "error" : "success");
-    }
-
-    $("btn-import-opml-file")?.addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      const f = dropped || fi?.files?.[0];
-      if (!f) return notify("请选择文件", "error");
-      const xml = (await f.text()).trim();
-      if (!xml) return notify("文件为空", "error");
-      await importOpml(btn, xml);
-    });
-
-    $("btn-import-opml-text")?.addEventListener("click", (e) => {
-      const xml = $("opml-xml-input").value.trim();
-      if (!xml) return notify("请先粘贴 OPML 内容", "error");
-      return importOpml(e.currentTarget, xml);
-    });
+      const message = [summary, ...errors].join("\n");
+      if (!added && !updated) return notify(message, invalid ? "error" : "info", dialog);
+      history.replaceState({ opmlResult: { message, invalid } }, "");
+      dialog.close();
+      const activeDialog = document.querySelector("dialog[open]");
+      if (activeDialog) activeDialog.addEventListener("close", () => location.reload(), { once: true });
+      else location.reload();
+    }));
   }
 
   function initSettingsPage() {

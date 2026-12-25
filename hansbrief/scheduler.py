@@ -67,9 +67,9 @@ class EditorialScheduler:
             if self._stop_event.is_set() or self._status.job:
                 return False
             if job == "sync" or sync_first:
-                self._status = JobStatus(job=job, step="sync", stage="刷新订阅…")
+                self._status = JobStatus(job=job, step="sync", stage="刷新订阅中")
             else:
-                self._status = JobStatus(job=job, step="select", stage="整理稿件…")
+                self._status = JobStatus(job=job, step="select", stage="整理稿件中")
             return True
 
     def _advance(self, step: ProgressStep, stage: str) -> None:
@@ -259,8 +259,6 @@ class EditorialScheduler:
         if self._thread_stop_event.is_set():
             self._finish()
             return {"status": "cancelled"}
-        if sync_first:
-            self._advance("select", "整理稿件…")
         llm = None
         try:
             config = self._get_config()
