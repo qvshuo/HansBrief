@@ -11,7 +11,7 @@ from contextlib import nullcontext
 from typing import Any, TypeVar
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from hansbrief.config import AppConfig, LLM_RETRY_LIMIT, LLMProfile
 from hansbrief.db import Database, json_dumps, utc_now_iso
@@ -420,12 +420,12 @@ class LLMClient:
         system_prompt: str,
         user_prompt: str,
         prompt_version: str,
-        json_mode: bool,
         schema_cls: type[TModel] | None = None,
         context: dict[str, Any] | None = None,
         cache_hint: str = "",
         on_progress: Callable[[int, int], None] | None = None,
     ) -> tuple[Any, bool]:
+        json_mode = schema_cls is not None
         profile = self.config.llm.get_profile(task_name)
         messages = [
             {"role": "system", "content": system_prompt},
@@ -437,29 +437,40 @@ class LLMClient:
         cached = self._get_cached(key)
         if cached is not None:
             raw_text, parsed_json = cached
-            if not json_mode:
+            if schema_cls is None:
                 if raw_text:
                     return raw_text, True
-            elif schema_cls is not None:
+            else:
                 try:
                     raw_obj = json.loads(parsed_json) if parsed_json else extract_json_payload(raw_text)
                     return schema_cls.model_validate(raw_obj, context=context), True
                 except Exception:
                     pass
 
-        raw_text, p_tokens, c_tokens = self._request_chat_completion(
-            profile, messages, json_mode=json_mode, serial=profile is self.config.llm.general,
-            on_stream_progress=on_progress,
-        )
-        if json_mode and schema_cls is not None:
+        for attempt in range(2):
+            raw_text, p_tokens, c_tokens = self._request_chat_completion(
+                profile, messages, json_mode=json_mode, serial=profile is self.config.llm.general,
+                on_stream_progress=on_progress,
+            )
+            if schema_cls is None:
+                result = raw_text
+                parsed_str = None
+                break
             try:
-                result: Any = schema_cls.model_validate(extract_json_payload(raw_text), context=context)
-                parsed_str: str | None = json_dumps(result.model_dump(mode="json"))
-            except Exception as exc:
+                result = schema_cls.model_validate(extract_json_payload(raw_text), context=context)
+                parsed_str = json_dumps(result.model_dump(mode="json"))
+                break
+            except ValidationError as exc:
+                errors = exc.errors(include_input=False)
+                if not all(error["type"] == "missing" for error in errors):
+                    raise LLMError("模型返回格式异常，请稍后重试") from exc
+                fields = "、".join(sorted({str(error["loc"][-1]) for error in errors}))
+                logger.warning("%s 响应缺少必填字段 %s（%d 处）", task_name, fields, len(errors))
+                if attempt:
+                    raise LLMError("模型连续两次遗漏必填字段，请稍后重试") from None
+                messages[-1]["content"] += f"\n\n上次输出遗漏了必填字段 {fields}。请逐项核对，重新输出完整 JSON。"
+            except ValueError as exc:
                 raise LLMError("模型返回格式异常，请稍后重试") from exc
-        else:
-            result = raw_text
-            parsed_str = None
 
         self._save_cache(
             cache_key=key,
@@ -490,7 +501,6 @@ class LLMClient:
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             prompt_version=prompt_version,
-            json_mode=True,
             schema_cls=schema_cls,
             context=context,
             cache_hint=cache_hint,
@@ -512,7 +522,6 @@ class LLMClient:
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             prompt_version=prompt_version,
-            json_mode=False,
             cache_hint=cache_hint,
             on_progress=on_progress,
         )

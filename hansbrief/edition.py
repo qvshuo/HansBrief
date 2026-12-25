@@ -285,7 +285,7 @@ def _format_write_prompt(
 ) -> str:
     blocks: list[str] = []
     for idx, st in enumerate(stories, 1):
-        hdr = f"=== 选题 {idx} [theme={st.theme} | depth={st.depth}"
+        hdr = f"=== 选题 {idx} [entry_ids={json_dumps(st.entry_ids)} | theme={st.theme} | depth={st.depth}"
         if st.prior_edition_id is not None:
             hdr += f" | prior_edition_id={st.prior_edition_id}"
         if st.working_angle:

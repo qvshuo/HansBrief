@@ -801,7 +801,7 @@ def test_invalid_editorial_response_keeps_inbox_and_allows_retry(tmp_db, app_con
         return {"groups": [{"theme": "主题", "items": [{"title": "Issue #123 [edition_id=9]", "summary": summary, "entry_ids": [eid]}]}]}
 
     responses = iter([
-        {}, {"stories": [{"theme": "主题", "entry_ids": [999]}]},
+        {}, {}, {"stories": [{"theme": "主题", "entry_ids": [999]}]},
         {"stories": [{"theme": "主题", "entry_ids": [first]}], "excluded": [{"entry_id": other, "reason": "ad"}]},
         {"groups": []}, draft(other), draft(first, "[entry_id=1]"), draft(first),
     ])
@@ -884,6 +884,44 @@ def test_interrupted_stream_is_not_cached(tmp_db, app_config):
             assert conn.execute("SELECT COUNT(*) FROM llm_cache").fetchone()[0] == 0
     finally:
         llm.close()
+
+
+def test_missing_write_sources_retry_once_without_guessing_or_caching(tmp_db, app_config):
+    ids = [_seed_entry(tmp_db, uid=str(i), title=str(i), body="更新", url=f"https://example.org/{i}") for i in range(17)]
+    sources = [ids[:2], *([eid] for eid in ids[2:])]
+    writes = []
+
+    def respond(request):
+        system, user = [m["content"] for m in json.loads(request.content)["messages"]]
+        if "第一阶段" in system:
+            data = {"stories": [{"theme": "进展", "entry_ids": group} for group in sources]}
+        else:
+            writes.append(user)
+            items = [{"title": str(group[0]), "summary": "已发布。"} for group in reversed(sources)]
+            if len(writes) == 4:
+                for item, group in zip(items, reversed(sources)):
+                    item["entry_ids"] = group
+            data = {"groups": [{"theme": "进展", "items": items}]}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(data)}}]})
+
+    llm = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(respond))
+    try:
+        with pytest.raises(LLMError, match="连续两次遗漏"):
+            generate_edition(tmp_db, app_config, llm, PromptLoader())
+        assert len(writes) == 2
+        assert count_unbriefed_entries(tmp_db) == 17
+        with tmp_db.read() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM llm_cache WHERE task_name='editorial_write'").fetchone()[0] == 0
+        result = generate_edition(tmp_db, app_config, llm, PromptLoader())
+    finally:
+        llm.close()
+    assert len(writes) == 4
+    assert all(f"entry_ids={group}" in writes[0] for group in sources)
+    assert "遗漏了必填字段 entry_ids" in writes[1]
+    items = result["edition"]["groups"][0]["items"]
+    assert {item["title"]: sorted(s["entry_id"] for s in item["sources"]) for item in items} == {
+        str(group[0]): group for group in sources
+    }
 
 
 def test_batched_coverage_and_atomic_retry(tmp_db, app_config):
