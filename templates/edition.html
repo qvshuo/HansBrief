@@ -3,7 +3,9 @@
 {% block content %}
 {% set edition_busy = status.job == 'edition' and status.state != 'idle' %}
 {% set edition_error = status.state == 'idle' and status.last_error and status.last_result == 'edition_error' %}
-<article class="hb-stack-6 hb-edition-page">
+{% set preview_count = 3 %}
+{% set show_toc = edition and edition.groups and edition.item_count > preview_count %}
+<article class="hb-stack-6 hb-edition-page{% if not show_toc %} hb-page-single{% endif %}">
   <div
     id="hb-edition-head"
     class="hb-edition-head hb-stack-4"
@@ -100,8 +102,6 @@
   {% elif edition and edition.groups %}
 
   <span class="hb-reading-progress" aria-hidden="true"></span>
-  {% set preview_count = 3 %}
-  {% set show_toc = edition.item_count > preview_count %}
   <div class="{% if show_toc %}hb-digest-layout{% endif %}">
     {% if show_toc %}
     <aside class="hb-toc-rail">

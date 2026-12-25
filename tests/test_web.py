@@ -454,8 +454,11 @@ def test_typography_assets_and_invariants(tmp_path: Path, tmp_config_path: Path)
             "text-wrap: pretty",
             "40ic",
             ".hb-edition-page",
+            ".hb-page-single",
         ):
             assert expected in css_text
+        assert "hb-page-single" in client.get("/entries").text
+        assert "hb-page-single" in client.get("/settings").text
         assert "!important" not in css_text
         assert "http://" not in css_text
         assert "https://" not in css_text
