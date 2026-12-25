@@ -11,7 +11,7 @@ from typing import Any, Iterator
 
 from hansbrief.text_utils import build_fts_query, tokenize_for_search
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 
 
 def utc_now_iso() -> str:
@@ -119,6 +119,7 @@ SCHEMA_INDEX_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_feeds_next_check ON feeds(enabled, next_check_at)",
     "CREATE INDEX IF NOT EXISTS idx_editions_no ON editions(edition_no DESC)",
     "CREATE INDEX IF NOT EXISTS idx_entries_status_pub ON entries(status, published_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_entries_inbox_dt ON entries(datetime(published_at) DESC) WHERE status = 'inbox'",
     "CREATE INDEX IF NOT EXISTS idx_entries_published ON entries(published_at DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_entries_untranslated ON entries(published_at DESC, id DESC) WHERE language != 'zh' AND zh_full_translation = '' AND plain_text != ''",
     "CREATE INDEX IF NOT EXISTS idx_entries_canonical_url ON entries(canonical_url)",
@@ -208,7 +209,7 @@ class Database:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version == _SCHEMA_VERSION:
                 return
-            if version not in (0, 1) or (version == 0 and conn.execute(
+            if version not in (0, 1, 2) or (version == 0 and conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entries'"
             ).fetchone()):
                 raise RuntimeError("数据库版本不受支持，请先备份并检查版本")

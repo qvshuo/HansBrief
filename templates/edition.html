@@ -3,7 +3,7 @@
 {% block content %}
 {% set edition_busy = status.job == 'edition' and status.state != 'idle' %}
 {% set edition_error = status.state == 'idle' and status.last_error and status.last_result == 'edition_error' %}
-<article class="hb-stack-6">
+<article class="hb-stack-6 hb-edition-page">
   <div
     id="hb-edition-head"
     class="hb-edition-head hb-stack-4"
@@ -23,7 +23,7 @@
       {% if edition %}
       <div class="hb-meta">
         <span class="hb-edition-date">{{ edition.created_at | local_date }}</span>
-        <span class="hb-dot hb-muted">约 {{ edition.estimated_minutes }} 分钟</span>
+        <span class="hb-dot hb-muted">约&nbsp;{{ edition.estimated_minutes }}&nbsp;分钟</span>
       </div>
       {% endif %}
     </header>
@@ -85,7 +85,7 @@
             <path d="M21 12a9 9 0 1 1-2.64-6.36" />
             <path d="M21 3v6h-6" />
           </svg>
-          <span class="hb-btn-label">{% if edition_busy %}更新中{% elif edition %}更新日报{% else %}生成日报{% endif %}</span>
+          <span class="hb-btn-label">{% if edition_busy %}更新中…{% elif edition %}更新日报{% else %}生成日报{% endif %}</span>
         </button>
       </div>
     </div>
@@ -117,11 +117,11 @@
             <div class="hb-toc-group-title">{{ group.theme }}</div>
             <ul id="toc-group-{{ loop.index }}">
               {% for item in items %}
-              <li{% if loop.index > preview_count %} class="hb-toc-extra"{% endif %}><a href="#item-{{ item.primary_entry_id }}">{{ item.title }}</a></li>
+              <li{% if loop.index > preview_count %} class="hb-toc-extra" hidden{% endif %}><a href="#item-{{ item.primary_entry_id }}">{{ item.title }}</a></li>
               {% endfor %}
             </ul>
             {% if items | length > preview_count %}
-            <button type="button" class="hb-toc-toggle" aria-controls="toc-group-{{ loop.index }}" aria-expanded="false" hidden>展开更多</button>
+            <button type="button" class="hb-toc-toggle" aria-controls="toc-group-{{ loop.index }}" aria-expanded="false">展开其余 {{ items | length - preview_count }} 篇</button>
             {% endif %}
           </div>
           {% endfor %}
@@ -152,7 +152,7 @@
                 {% if item.detail_id %}
                 <a href="/entries/{{ item.detail_id }}">{{ item.title }}</a>
                 {% elif item.original_url %}
-                <a href="{{ item.original_url }}" target="_blank" rel="noopener noreferrer">{{ item.title }} ↗</a>
+                <a href="{{ item.original_url }}" target="_blank" rel="noopener noreferrer">{{ item.title }}&nbsp;↗</a>
                 {% else %}
                 {{ item.title }}
                 {% endif %}
@@ -161,7 +161,7 @@
 
             {% if item.delta_note %}
             <p class="hb-delta">
-              <strong>{% if item.prior_edition_id %}<a href="/editions/{{ item.prior_edition_id }}">延续第 {{ item.prior_edition_no }} 期</a>{% else %}进展{% endif %}：</strong>{{ item.delta_note }}
+              <strong>{% if item.prior_edition_id %}<a href="/editions/{{ item.prior_edition_id }}">延续第&nbsp;{{ item.prior_edition_no }}&nbsp;期</a>{% else %}进展{% endif %}：</strong>{{ item.delta_note }}
             </p>
             {% endif %}
 
@@ -207,7 +207,7 @@
             </div>
             {% elif item.sources and item.sources[0].url %}
             <div class="hb-item-footer hb-muted">
-              <a href="{{ item.sources[0].url }}" target="_blank" rel="noopener noreferrer" class="hb-source-link">阅读原文 ↗</a>
+              <a href="{{ item.sources[0].url }}" target="_blank" rel="noopener noreferrer" class="hb-source-link">阅读原文&nbsp;↗</a>
             </div>
             {% endif %}
           </article>

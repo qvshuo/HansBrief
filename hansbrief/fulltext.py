@@ -117,7 +117,7 @@ def refresh_entry_fulltext(
     new_hash = compute_content_hash(row["raw_title"], scraped_plain)
     language = detect_language(row["raw_title"], scraped_plain)
     with db.transaction() as conn:
-        conn.execute(
+        cur = conn.execute(
             """
             UPDATE entries
             SET raw_content_html = ?,
@@ -140,6 +140,8 @@ def refresh_entry_fulltext(
                 entry_id,
             ),
         )
+        if cur.rowcount == 0:
+            raise ValueError("找不到该文章")
         db.index_entry(conn, entry_id)
 
     return {

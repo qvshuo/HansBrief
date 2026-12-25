@@ -14,9 +14,7 @@ import httpx
 from hansbrief.config import (
     FULLTEXT_CONCURRENCY,
     RSS_FETCH_CONCURRENCY,
-    RSS_INITIAL_ENTRY_LIMIT,
-    RSS_INITIAL_LOOKBACK_HOURS,
-    RSS_MAX_ARTICLE_AGE_DAYS,
+    DAILY_LOOKBACK_HOURS,
     RSS_POLL_INTERVAL_MINUTES,
 )
 from hansbrief.db import Database, json_dumps, utc_now_iso
@@ -197,20 +195,17 @@ def _ingest_feed_entries(
     parsed: ParsedFeed,
     now_dt: datetime,
     *,
-    initial_lookback_hours: int = RSS_INITIAL_LOOKBACK_HOURS,
-    max_article_age_days: int = RSS_MAX_ARTICLE_AGE_DAYS,
+    lookback_hours: int = DAILY_LOOKBACK_HOURS,
 ) -> tuple[int, int, list[int]]:
     now_iso = now_dt.isoformat(timespec="seconds")
     feed_id = int(feed_row["feed_id"])
-    is_initial_check = feed_row["last_checked_at"] is None
     next_check_iso = (now_dt + timedelta(minutes=RSS_POLL_INTERVAL_MINUTES)).isoformat(
         timespec="seconds"
     )
 
     effective_site_url = (feed_row["site_url"] or parsed.site_url or "").strip()
 
-    initial_cutoff_dt = now_dt - timedelta(hours=initial_lookback_hours)
-    stale_cutoff_dt = now_dt - timedelta(days=max_article_age_days)
+    cutoff_dt = now_dt - timedelta(hours=lookback_hours)
 
     sorted_entries: list[ParsedEntry] = sorted(
         parsed.entries, key=lambda e: e.published_at, reverse=True
@@ -284,13 +279,10 @@ def _ingest_feed_entries(
             published_iso = pub_dt.isoformat(timespec="seconds")
 
             skip = (
-                (is_initial_check and len(new_eligible_ids) >= RSS_INITIAL_ENTRY_LIMIT)
-                or (canonical and canonical in seen_urls)
+                (canonical and canonical in seen_urls)
                 or (plain_text and content_hash in seen_hashes)
+                or (not item.date_missing and pub_dt < cutoff_dt)
             )
-            if not item.date_missing:
-                cutoff = initial_cutoff_dt if is_initial_check and new_eligible_ids else stale_cutoff_dt
-                skip = skip or pub_dt < cutoff
 
             if skip:
                 conn.execute(
@@ -420,8 +412,7 @@ def sync_feeds(
     now: datetime | None = None,
     transport: httpx.BaseTransport | None = None,
     fulltext_transport: httpx.BaseTransport | None = None,
-    initial_lookback_hours: int = RSS_INITIAL_LOOKBACK_HOURS,
-    max_article_age_days: int = RSS_MAX_ARTICLE_AGE_DAYS,
+    lookback_hours: int = DAILY_LOOKBACK_HOURS,
     stop_event: threading.Event | None = None,
 ) -> SyncResult:
     now_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -471,8 +462,7 @@ def sync_feeds(
                     fresh,
                     parsed,
                     now_dt,
-                    initial_lookback_hours=initial_lookback_hours,
-                    max_article_age_days=max_article_age_days,
+                    lookback_hours=lookback_hours,
                 )
                 if fulltext_ids:
                     refresh_fulltexts(
@@ -503,10 +493,11 @@ def sync_feeds(
             result.inserted += inserted
             result.seeded_skipped += skipped
 
-    with db.transaction() as conn:
-        conn.execute(
-            "UPDATE sync_state SET last_sync_at = ? WHERE id = 1",
-            (now_iso,),
-        )
+    if feed_id is None and result.feeds_succeeded > 0:
+        with db.transaction() as conn:
+            conn.execute(
+                "UPDATE sync_state SET last_sync_at = ? WHERE id = 1",
+                (now_iso,),
+            )
 
     return result

@@ -101,7 +101,6 @@ class EditorialScheduler:
                 """
                 SELECT
                     (SELECT COUNT(*) FROM feeds WHERE enabled = 1 AND consecutive_errors > 0) AS failed_feeds,
-                    (SELECT COUNT(*) FROM entries WHERE status = 'inbox') AS unbriefed_count,
                     (SELECT id FROM editions ORDER BY edition_no DESC LIMIT 1) AS latest_id,
                     (SELECT edition_no FROM editions ORDER BY edition_no DESC LIMIT 1) AS latest_no
                 """
@@ -111,7 +110,6 @@ class EditorialScheduler:
             "job": st.job,
             "stage": st.stage,
             "step": st.step,
-            "unbriefed_count": row["unbriefed_count"],
             "last_error": st.last_error,
             "last_result": st.last_result,
             "llm_ready": config.is_llm_ready(),
@@ -325,7 +323,7 @@ class EditorialScheduler:
                         and config.is_llm_ready()
                         and monotonic_time.monotonic() >= self._edition_retry_after
                         and self._is_schedule_due(config, now_utc)
-                        and count_unbriefed_entries(self.db) > 0
+                        and count_unbriefed_entries(self.db, now=now_utc) > 0
                         and self._try_start("edition")
                     ):
                         res = await asyncio.to_thread(self._run_edition, False)

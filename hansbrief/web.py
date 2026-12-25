@@ -372,15 +372,12 @@ def _register_pages(app: FastAPI) -> None:
                 active_feed = dict(frow)
                 where_clause = "WHERE e.feed_id = ?"
                 params.append(feed_id)
-            count_row = conn.execute(
-                f"""
-                SELECT COUNT(*), COALESCE(SUM(CASE WHEN e.status = 'inbox' THEN 1 ELSE 0 END), 0)
-                FROM entries e {where_clause}
-                """,
-                params,
-            ).fetchone()
-            total = int(count_row[0])
-            inbox_count = int(count_row[1])
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM entries e {where_clause}",
+                    params,
+                ).fetchone()[0]
+            )
             total_pages = max(1, (total + per_page - 1) // per_page)
             page = min(page, total_pages)
             offset = (page - 1) * per_page
@@ -443,7 +440,6 @@ def _register_pages(app: FastAPI) -> None:
                 "page_title": page_title,
                 "entries": entries,
                 "total": total,
-                "inbox_count": inbox_count,
                 "page": page,
                 "total_pages": total_pages,
                 "active_feed": active_feed,

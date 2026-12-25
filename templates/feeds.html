@@ -50,7 +50,7 @@
               </div>
               <div class="hb-muted hb-caption hb-break">{{ f.feed_url }}</div>
               {% if f.last_error %}
-              <div class="hb-feed-error hb-danger hb-caption" title="{{ f.last_error | e }}">刷新异常（{{ f.consecutive_errors }} 次）：{{ f.last_error[:90] }}</div>
+              <div class="hb-feed-error hb-danger hb-caption hb-tabular" title="{{ f.last_error | e }}">刷新异常（{{ f.consecutive_errors }} 次）：{{ f.last_error[:90] }}</div>
               {% endif %}
             </div>
           </td>

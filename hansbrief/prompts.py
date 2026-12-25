@@ -9,6 +9,7 @@ _VERSION_RE = re.compile(r"^\s*<!--\s*version:\s*([^\s>]+)\s*-->\s*\n?", re.IGNO
 PROMPT_NAMES: frozenset[str] = frozenset(
     {
         "editorial_select",
+        "editorial_reconcile",
         "editorial_write",
         "translate_content",
         "translate_title",

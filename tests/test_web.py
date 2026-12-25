@@ -206,7 +206,7 @@ def test_entries_and_entry_detail_tabs(tmp_path: Path, tmp_config_path: Path) ->
         ent_r = client.get("/entries")
         assert ent_r.status_code == 200
         assert "共 6 篇" in ent_r.text
-        assert "待编 0 篇" in ent_r.text
+        assert "待编" not in ent_r.text
         assert ent_r.text.index("内核补丁跟进") < ent_r.text.index("内核高危漏洞修复")
         assert client.get("/entries", params={"feed_id": 9999}).status_code == 404
 
@@ -427,3 +427,39 @@ def test_edition_links_survive_deleted_sources(tmp_path):
         assert "Feed Alpha" in detail.text and 'href="/entries?feed_id=2"' not in detail.text
         assert 'href="/entries?feed_id=3"' in detail.text
         assert 'href="https://sec.example/cve"' in home
+
+
+def test_typography_assets_and_invariants(tmp_path: Path, tmp_config_path: Path) -> None:
+    db_path = tmp_path / "typo.db"
+    _seed_web_db(db_path)
+    app = create_app(db_path=db_path, config_path=tmp_config_path, start_scheduler=False)
+    with TestClient(app) as client:
+        font_r = client.get("/static/vendor/inter-latin-standard-normal.woff2")
+        assert font_r.status_code == 200
+        assert font_r.content.startswith(b"wOF2")
+
+        home = client.get("/")
+        assert home.status_code == 200
+        assert "hb-edition-page" in home.text
+        assert (
+            '<link rel="preload" href="/static/vendor/inter-latin-standard-normal.woff2" '
+            'as="font" type="font/woff2" crossorigin />'
+        ) in home.text
+
+        css_text = client.get("/static/app.css").text
+        for expected in (
+            '"Inter Variable"',
+            "text-autospace: normal",
+            "text-wrap: balance",
+            "text-wrap: pretty",
+            "40ic",
+            ".hb-edition-page",
+        ):
+            assert expected in css_text
+        assert "!important" not in css_text
+        assert "http://" not in css_text
+        assert "https://" not in css_text
+
+    templates_dir = Path(__file__).resolve().parent.parent / "templates"
+    for tpl in templates_dir.glob("*.html"):
+        assert "style=" not in tpl.read_text(encoding="utf-8"), tpl.name

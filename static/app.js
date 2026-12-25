@@ -97,7 +97,7 @@
     if (!btn) return;
     btn.disabled = busy;
     btn.dataset.busy = busy ? "true" : "false";
-    const text = busy ? "更新中" : (btn.dataset.idleLabel || "更新日报");
+    const text = busy ? "更新中…" : (btn.dataset.idleLabel || "更新日报");
     const lbl = btn.querySelector(".hb-btn-label");
     lbl ? (lbl.textContent = text) : (btn.textContent = text);
   }
@@ -129,7 +129,7 @@
         postJSON("/api/status/dismiss").catch(() => {});
       } else if (st.last_result === "empty" || st.last_result === "no_signal") {
         setEditionBusy(head, btn, stageEl, false);
-        notify(st.last_result === "empty" ? "暂无新内容" : "本次没有需要报道的新内容", "info");
+        notify(st.last_result === "empty" ? "近 24 小时暂无新内容" : "本次没有需要报道的新内容", "info");
       } else if (st.last_result === "ready") {
         const target = st.latest_edition_id ? `/editions/${st.latest_edition_id}` : "/";
         window.location.href = target;
@@ -222,7 +222,7 @@
         if (res.ok) {
           if (res.data.feeds_failed) notify("刷新异常", "error");
           else if (res.data.inserted > 0) notify(`已刷新，新增 ${res.data.inserted} 篇文章`, "success");
-          else notify("已是最新", "info");
+          else notify(res.data.seeded_skipped > 0 ? "近 24 小时无新文章" : "已是最新", "info");
           if (res.data.inserted || res.data.feeds_failed || syncBtn.closest("tr").querySelector(".hb-feed-error")) {
             setTimeout(() => {
               if (canReloadFeeds()) location.reload();
@@ -301,9 +301,13 @@
     function renderGroup(button) {
       const expanded = button.getAttribute("aria-expanded") === "true";
       const extras = $(button.getAttribute("aria-controls")).querySelectorAll(".hb-toc-extra");
-      for (const row of extras) row.hidden = !expanded && !row.contains(current);
-      button.hidden = !expanded && extras.length === 1 && !extras[0].hidden;
-      button.textContent = expanded ? "收起" : "展开更多";
+      let hiddenCount = 0;
+      for (const row of extras) {
+        row.hidden = !expanded && !row.contains(current);
+        if (row.hidden) hiddenCount += 1;
+      }
+      button.hidden = !expanded && hiddenCount === 0;
+      button.textContent = expanded ? "收起" : `展开其余 ${hiddenCount} 篇`;
     }
 
     const toggles = toc?.querySelectorAll(".hb-toc-toggle") || [];
@@ -312,6 +316,17 @@
       sync();
       desktop.addEventListener("change", sync);
       toc.addEventListener("toggle", revealCurrent);
+      toc.addEventListener("click", (e) => {
+        if (desktop.matches || !(e.target instanceof Element)) return;
+        const link = e.target.closest("a[href^='#']");
+        if (!link) return;
+        const target = $(link.hash.slice(1));
+        if (!target) return;
+        e.preventDefault();
+        toc.open = false;
+        target.scrollIntoView();
+        history.replaceState(null, "", link.hash);
+      });
       for (const button of toggles) {
         button.addEventListener("click", () => {
           button.setAttribute("aria-expanded", String(button.getAttribute("aria-expanded") !== "true"));
@@ -467,7 +482,7 @@
       notify(message, invalid ? "error" : "success");
     }
 
-    $("btn-import-opml").addEventListener("click", (e) => withBusy(e.currentTarget, "导入中", async () => {
+    $("btn-import-opml").addEventListener("click", (e) => withBusy(e.currentTarget, "导入中…", async () => {
       dialog.querySelector(".hb-dialog-feedback").textContent = "";
       let xml;
       if ($("opml-panel-file").hidden) {

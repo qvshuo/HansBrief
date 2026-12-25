@@ -23,6 +23,7 @@ def test_initial_cold_start_dedup_and_idempotency(tmp_db: Database) -> None:
       <item><guid>2</guid><title>Post Two</title><link>https://eng.example/2</link><pubDate>Mon, 21 Dec 2026 09:00:00 GMT</pubDate><description>Body 2</description></item>
       <item><guid>3</guid><title>Post Three</title><link>https://eng.example/3</link><pubDate>Mon, 21 Dec 2026 08:00:00 GMT</pubDate><description>Body 3</description></item>
       <item><guid>4</guid><title>Post One Dup</title><link>https://eng.example/1?utm_source=x</link><pubDate>Mon, 21 Dec 2026 07:00:00 GMT</pubDate><description>Body 1 dup</description></item>
+      <item><guid>5</guid><title>Post Stale</title><link>https://eng.example/stale</link><pubDate>Sun, 20 Dec 2026 20:00:00 GMT</pubDate><description>Too old</description></item>
     </channel></rss>"""
 
     add_feed(tmp_db, feed_url="https://eng.example/rss.xml")
@@ -34,10 +35,9 @@ def test_initial_cold_start_dedup_and_idempotency(tmp_db: Database) -> None:
         tmp_db,
         now=now,
         transport=transport,
-        initial_lookback_hours=48,
     )
     assert res1.inserted == 3
-    assert res1.seeded_skipped == 1
+    assert res1.seeded_skipped == 2
     with tmp_db.read() as conn:
         pool_cnt = conn.execute(
             "SELECT COUNT(*) AS c FROM entries WHERE status = 'inbox'"
@@ -51,7 +51,7 @@ def test_initial_cold_start_dedup_and_idempotency(tmp_db: Database) -> None:
         ).fetchone()
     assert pool_cnt == 3
     assert entry_cnt == 3
-    assert seen_uids == {"4"}
+    assert seen_uids == {"4", "5"}
     assert zh_row["language"] == "zh" and zh_row["zh_full_translation"] == ""
 
     res2 = sync_feeds(
@@ -59,10 +59,21 @@ def test_initial_cold_start_dedup_and_idempotency(tmp_db: Database) -> None:
         force=True,
         now=now,
         transport=transport,
-        initial_lookback_hours=48,
     )
     assert res2.inserted == 0
     assert res2.seeded_skipped == 0
+    with tmp_db.read() as conn:
+        full_sync_at = conn.execute("SELECT last_sync_at FROM sync_state WHERE id = 1").fetchone()[0]
+    assert full_sync_at == now.isoformat(timespec="seconds")
+    sync_feeds(
+        tmp_db,
+        feed_id=1,
+        force=True,
+        now=datetime(2026, 12, 22, 1, 0, tzinfo=timezone.utc),
+        transport=transport,
+    )
+    with tmp_db.read() as conn:
+        assert conn.execute("SELECT last_sync_at FROM sync_state WHERE id = 1").fetchone()[0] == full_sync_at
 
 
 def test_per_feed_error_backoff_and_isolation(tmp_db: Database) -> None:
@@ -531,12 +542,19 @@ def test_scheduler_job_status_and_translator_no_starvation(
 def test_failed_ingest_is_isolated_and_retry_keeps_recent_articles(tmp_db, monkeypatch):
     from hansbrief import sync
 
+    now = datetime(2026, 12, 22, 0, 0, tzinfo=timezone.utc)
     bad = add_feed(tmp_db, feed_url="https://bad.example/rss")
     add_feed(tmp_db, feed_url="https://good.example/rss")
 
     def feed(request):
         name = request.url.host
-        items = [{"id": str(i), "title": f"{name} {i}"} for i in range(12)]
+        items = [
+            {"id": f"fresh-{i}", "title": f"{name} fresh {i}", "date_published": f"2026-12-21T{10 + i:02}:00:00Z"}
+            for i in range(7)
+        ] + [
+            {"id": f"stale-{i}", "title": f"{name} stale {i}", "date_published": f"2026-12-20T{10 + i:02}:00:00Z"}
+            for i in range(5)
+        ]
         return httpx.Response(200, json={"title": name, "items": items})
 
     ingest = sync._ingest_feed_entries
@@ -549,26 +567,32 @@ def test_failed_ingest_is_isolated_and_retry_keeps_recent_articles(tmp_db, monke
     transport = httpx.MockTransport(feed)
     with monkeypatch.context() as m:
         m.setattr(sync, "_ingest_feed_entries", fail_one)
-        result = sync_feeds(tmp_db, transport=transport)
-    assert (result.feeds_failed, result.feeds_succeeded, result.inserted, result.seeded_skipped) == (1, 1, 5, 7)
-    retry = sync_feeds(tmp_db, transport=transport, force=True)
-    assert (retry.inserted, retry.seeded_skipped) == (5, 7)
+        result = sync_feeds(tmp_db, now=now, transport=transport)
+    assert (result.feeds_failed, result.feeds_succeeded, result.inserted, result.seeded_skipped) == (1, 1, 7, 5)
+    retry = sync_feeds(tmp_db, now=now, transport=transport, force=True)
+    assert (retry.inserted, retry.seeded_skipped) == (7, 5)
 
 
-def test_initial_limit_counts_only_newest_eligible_entries(tmp_db):
+def test_sync_lookback_24h_without_count_limit(tmp_db):
     add_feed(tmp_db, feed_url="https://example.org/rss")
     now = datetime(2026, 12, 22, tzinfo=timezone.utc)
     items = [
-        {"id": str(i), "url": f"https://example.org/{i}", "date_published": f"2026-12-21T{i:02}:00:00Z"}
+        {"id": str(i), "url": f"https://example.org/{i}", "date_published": f"2026-12-21T{i + 1:02}:00:00Z"}
         for i in range(8)
+    ] + [
+        {"id": "stale-1", "url": "https://example.org/s1", "date_published": "2026-12-20T22:00:00Z"},
+        {"id": "stale-2", "url": "https://example.org/s2", "date_published": "2026-12-20T23:00:00Z"},
     ]
-    items.append(dict(items[-1], id="duplicate"))
+    items.append(dict(items[7], id="duplicate"))
     transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"title": "Feed", "items": items}))
     first = sync_feeds(tmp_db, transport=transport, now=now)
-    assert (first.inserted, first.seeded_skipped) == (5, 4)
+    assert (first.inserted, first.seeded_skipped) == (8, 3)
     with tmp_db.read() as conn:
-        assert {row[0] for row in conn.execute("SELECT entry_uid FROM entries")} == {"3", "4", "5", "6", "7"}
-    items.extend({"id": str(i), "title": f"New {i}"} for i in range(8, 15))
+        assert {row[0] for row in conn.execute("SELECT entry_uid FROM entries")} == {str(i) for i in range(8)}
+    items.extend(
+        {"id": str(i), "title": f"New {i}", "date_published": f"2026-12-21T{i + 2:02}:00:00Z"}
+        for i in range(8, 15)
+    )
     refresh = sync_feeds(tmp_db, transport=transport, now=now, force=True)
     assert (refresh.inserted, refresh.seeded_skipped) == (7, 0)
 

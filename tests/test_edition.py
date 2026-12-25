@@ -20,6 +20,7 @@ from hansbrief.text_utils import sanitize_html
 
 
 SELECT_PROMPT = PromptLoader().get("editorial_select").content
+RECONCILE_PROMPT = PromptLoader().get("editorial_reconcile").content
 TITLE_PROMPT = PromptLoader().get("translate_title").content
 
 
@@ -31,10 +32,11 @@ def _seed_entry(
     title: str,
     body: str,
     url: str,
-    published_at: str = "2026-12-22T01:00:00+00:00",
+    published_at: str | None = None,
     feed_title: str = "Sys Feed",
 ) -> int:
     now_iso = utc_now_iso()
+    pub_iso = published_at or now_iso
     with db.transaction() as conn:
         conn.execute(
             "INSERT OR IGNORE INTO feeds (feed_id, feed_url, title, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
@@ -58,7 +60,7 @@ def _seed_entry(
                 f"<p>{body}</p>",
                 body,
                 f"hash-{uid}",
-                published_at,
+                pub_iso,
                 now_iso,
             ),
         )
@@ -76,6 +78,7 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
         title="PostgreSQL 18.2 Released",
         body="Teaser only...",
         url="https://pg.test/18-2",
+        published_at="2026-12-22T00:30:00+00:00",
     )
     with tmp_db.transaction() as conn:
         conn.execute("UPDATE feeds SET fetch_fulltext = 1 WHERE feed_id = 1")
@@ -85,6 +88,7 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
         title="Black Friday Cloud Sale",
         body="Buy hosting 50% off now!",
         url="https://ad.test/sale",
+        published_at="2026-12-22T00:30:00+00:00",
     )
 
     scraped_urls: list[str] = []
@@ -191,6 +195,7 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
         title="PG 18.2 ARM64 OOM Report",
         body="On ARM64 16-core with 500GB WAL backlog, OOM still occurs unless capped at 8GB.",
         url="https://ops.test/pg-oom",
+        published_at="2026-12-22T02:00:00+00:00",
     )
 
     def llm_ed2(req: httpx.Request) -> httpx.Response:
@@ -239,6 +244,7 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
         app_config,
         LLMClient(tmp_db, app_config, transport=httpx.MockTransport(llm_ed2)),
         prompts,
+        now=datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc),
     )
     assert res2["status"] == "ready"
     item2 = res2["edition"]["groups"][0]["items"][0]
@@ -719,7 +725,7 @@ def test_similar_articles_keep_both_sources_and_interleave_feeds(
         feed_title="Feed One",
     )
 
-    assert [row["id"] for row in _load_inbox(tmp_db)] == [distinct_c, reprint_b, reprint_a]
+    assert [row["id"] for row in _load_inbox(tmp_db, now=datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc))] == [distinct_c, reprint_b, reprint_a]
 
     def handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode("utf-8"))
@@ -813,7 +819,9 @@ def test_invalid_editorial_response_keeps_inbox_and_allows_retry(tmp_db, app_con
         return {"groups": [{"theme": "主题", "items": [{"title": "Issue #123 [edition_id=9]", "summary": summary, "entry_ids": [eid]}]}]}
 
     responses = iter([
-        {}, {}, {"stories": [{"theme": "主题", "entry_ids": [999]}]},
+        {}, {},
+        {"stories": [{"theme": "主题", "entry_ids": [999]}]},
+        {"stories": [{"theme": "主题", "entry_ids": [999]}]},
         {"stories": [{"theme": "主题", "entry_ids": [first]}], "excluded": [{"entry_id": other, "reason": "ad"}]},
         {"groups": []}, draft(other), draft(other), draft(first, "[entry_id=1]"), draft(first),
     ])
@@ -952,6 +960,9 @@ def test_batched_coverage_and_atomic_retry(tmp_db, app_config):
                 {"theme": "更新", "depth": "deep", "priority": 100 - i, "entry_ids": [i]}
                 for i in batch[::2]
             ]}
+        elif system == RECONCILE_PROMPT:
+            story_ids = list(map(int, re.findall(r"^\[S(\d+) \|", user, re.M)))
+            data = {"groups": [{"theme": "更新", "stories": [{"story_ids": [sid]} for sid in story_ids]}]}
         else:
             batch = list(map(int, re.findall(r"^--- 文章 \[entry_id=(\d+)", user, re.M)))
             writes.append(len(batch))
@@ -1025,3 +1036,220 @@ def test_single_long_paragraph_splits_repeatedly(tmp_db, app_config):
         assert result["safe_translation_html"].count("x") == 18000
     finally:
         llm.close()
+
+
+def test_cross_batch_reconcile_merges_stories_and_folds_themes(tmp_db, app_config):
+    e_bbc_eim = _seed_entry(
+        tmp_db, feed_id=1, uid="bbc-eim", title="OpenAI halts EIM1 wedding experiment",
+        body="Agents built a virtual world.", url="https://bbc.test/eim1", feed_title="BBC 中文",
+    )
+    e_ai_other = _seed_entry(
+        tmp_db, feed_id=1, uid="ai-2", title="Qwen releases open model",
+        body="Weights published.", url="https://bbc.test/qwen", feed_title="BBC 中文",
+    )
+    e_wildfire = _seed_entry(
+        tmp_db, feed_id=1, uid="fire", title="California wildfire review",
+        body="Forest management analysis.", url="https://bbc.test/fire", feed_title="BBC 中文",
+    )
+    e_36kr_eim = _seed_entry(
+        tmp_db, feed_id=2, uid="36kr-eim", title="OpenAI 公布 EIM-1 集体婚礼报告",
+        body="17 个智能体开发虚拟游戏并举办婚礼。", url="https://36kr.test/eim1", feed_title="36氪",
+    )
+    e_mideast = _seed_entry(
+        tmp_db, feed_id=2, uid="me", title="霍尔木兹海峡航运遇袭",
+        body="油轮遇袭数量创新高。", url="https://36kr.test/me", feed_title="36氪",
+    )
+    e_politics = _seed_entry(
+        tmp_db, feed_id=2, uid="pol", title="美国国会通过芯片出口法案",
+        body="参众两院一致通过。", url="https://36kr.test/chip", feed_title="36氪",
+    )
+
+    reconcile_calls = []
+
+    def respond(request):
+        system, user = [m["content"] for m in json.loads(request.content)["messages"]]
+        if system == SELECT_PROMPT:
+            batch_ids = set(map(int, re.findall(r"^\[#(\d+) \|", user, re.M)))
+            if e_bbc_eim in batch_ids:
+                data = {"stories": [
+                    {"theme": "AI 代理失控", "depth": "pulse", "priority": 74, "entry_ids": [e_bbc_eim], "working_angle": "BBC 报 OpenAI 叫停 EIM1 婚礼实验"},
+                    {"theme": "AI 模型与产品", "depth": "pulse", "priority": 65, "entry_ids": [e_ai_other], "working_angle": "开源新模型发布"},
+                    {"theme": "野火与消防", "depth": "pulse", "priority": 35, "entry_ids": [e_wildfire], "working_angle": "加州山火回顾"},
+                ]}
+            else:
+                data = {"stories": [
+                    {"theme": "AI 智能体", "depth": "deep", "priority": 78, "entry_ids": [e_36kr_eim], "working_angle": "36氪报 OpenAI EIM-1 集体婚礼报告"},
+                    {"theme": "中东局势", "depth": "pulse", "priority": 70, "entry_ids": [e_mideast], "working_angle": "霍尔木兹海峡遇袭"},
+                    {"theme": "国际与时政", "depth": "deep", "priority": 85, "entry_ids": [e_politics], "working_angle": "美国国会通过芯片法案"},
+                ]}
+        elif system == RECONCILE_PROMPT:
+            reconcile_calls.append(user)
+            sid_by_eid = {}
+            for block in re.split(r"\n\n+", user):
+                m = re.match(r"^\[S(\d+) \|", block)
+                if not m:
+                    continue
+                sid = int(m.group(1))
+                for title, eid in (
+                    ("OpenAI halts EIM1 wedding experiment", e_bbc_eim),
+                    ("Qwen releases open model", e_ai_other),
+                    ("California wildfire review", e_wildfire),
+                    ("OpenAI 公布 EIM-1 集体婚礼报告", e_36kr_eim),
+                    ("霍尔木兹海峡航运遇袭", e_mideast),
+                    ("美国国会通过芯片出口法案", e_politics),
+                ):
+                    if f"标题：{title}" in block:
+                        sid_by_eid[eid] = sid
+            if len(reconcile_calls) == 1:
+                data = {"groups": [
+                    {"theme": "AI 与前沿科技", "stories": [
+                        {"story_ids": [sid_by_eid[e_bbc_eim], sid_by_eid[e_36kr_eim]], "depth": "deep", "priority": 80, "working_angle": "OpenAI EIM-1 实验与集体婚礼跨源合并"},
+                        {"story_ids": [sid_by_eid[e_ai_other]]},
+                    ]},
+                    {"theme": "国际与时政", "stories": [
+                        {"story_ids": [sid_by_eid[e_politics]]},
+                        {"story_ids": [sid_by_eid[e_mideast]]},
+                    ]},
+                    {"theme": "野火与消防", "stories": [
+                        {"story_ids": [sid_by_eid[e_wildfire]]},
+                    ]},
+                ]}
+            else:
+                assert "野火与消防" in user
+                data = {"groups": [
+                    {"theme": "AI 与前沿科技", "stories": [
+                        {"story_ids": [sid_by_eid[e_bbc_eim], sid_by_eid[e_36kr_eim]], "depth": "deep", "priority": 80, "working_angle": "OpenAI EIM-1 实验与集体婚礼跨源合并"},
+                        {"story_ids": [sid_by_eid[e_ai_other]]},
+                    ]},
+                    {"theme": "国际与时政", "stories": [
+                        {"story_ids": [sid_by_eid[e_politics]]},
+                        {"story_ids": [sid_by_eid[e_mideast]]},
+                        {"story_ids": [sid_by_eid[e_wildfire]]},
+                    ]},
+                ]}
+        else:
+            blocks = re.findall(r"=== 选题 \d+ \[entry_ids=(\[[^\]]+\])", user)
+            items = [
+                {"title": f"报道 {idx}", "summary": "摘要。", "entry_ids": json.loads(raw_ids)}
+                for idx, raw_ids in enumerate(blocks, 1)
+            ]
+            data = {"groups": [{"theme": "AI 代理失控", "items": items}]}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(data, ensure_ascii=False)}}]})
+
+    llm = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(respond))
+    try:
+        stages = []
+        result = generate_edition(
+            tmp_db, app_config, llm, PromptLoader(),
+            select_batch_size=3, on_progress=lambda _step, stage: stages.append(stage),
+        )
+    finally:
+        llm.close()
+
+    assert "归并选题中" in stages
+    assert len(reconcile_calls) == 2
+    groups = result["edition"]["groups"]
+    theme_names = {g["theme"] for g in groups}
+    assert theme_names == {"AI 与前沿科技", "国际与时政"}
+    assert "AI 代理失控" not in theme_names
+    assert all(len(g["items"]) >= 2 for g in groups)
+    merged_item = next(
+        it for g in groups for it in g["items"]
+        if {s["entry_id"] for s in it["sources"]} == {e_bbc_eim, e_36kr_eim}
+    )
+    assert merged_item["article_count"] == 2
+    assert merged_item["distinct_feed_count"] == 2
+    assert merged_item["depth"] == "deep"
+
+
+def test_edition_only_includes_last_24_hours(tmp_db, app_config):
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+    fresh_id = _seed_entry(
+        tmp_db, uid="fresh", title="Fresh Update", body="Within 24h.",
+        url="https://a.test/fresh", published_at="2026-12-22T10:00:00+00:00",
+    )
+    stale_id = _seed_entry(
+        tmp_db, uid="stale", title="Stale Update", body="Older than 24h.",
+        url="https://a.test/stale", published_at="2026-12-21T11:00:00+00:00",
+    )
+    assert count_unbriefed_entries(tmp_db, now=now) == 1
+    seen_select_ids = []
+
+    def respond(request):
+        system, user = [m["content"] for m in json.loads(request.content)["messages"]]
+        if system == SELECT_PROMPT:
+            ids = list(map(int, re.findall(r"^\[#(\d+) \|", user, re.M)))
+            seen_select_ids.extend(ids)
+            data = {"stories": [{"theme": "软件与开源", "depth": "pulse", "entry_ids": ids}]}
+        else:
+            data = {"groups": [{"theme": "软件与开源", "items": [{"title": "新动态", "summary": "24 小时内更新。", "entry_ids": [fresh_id]}]}]}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(data, ensure_ascii=False)}}]})
+
+    llm = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(respond))
+    try:
+        res1 = generate_edition(tmp_db, app_config, llm, PromptLoader(), now=now)
+        assert seen_select_ids == [fresh_id]
+        assert res1["status"] == "ready"
+        assert res1["pool_count"] == 1
+        assert res1["edition"]["item_count"] == 1
+        assert count_unbriefed_entries(tmp_db, now=now) == 0
+
+        calls_before = len(seen_select_ids)
+        res2 = generate_edition(tmp_db, app_config, llm, PromptLoader(), now=now)
+        assert res2["status"] == "empty"
+        assert res2["edition"] is None
+        assert len(seen_select_ids) == calls_before
+    finally:
+        llm.close()
+    with tmp_db.read() as conn:
+        statuses = dict(conn.execute("SELECT id, status FROM entries").fetchall())
+    assert statuses == {fresh_id: "briefed", stale_id: "inbox"}
+
+
+def test_reconcile_degrades_gracefully_on_singleton_retry_and_truncation(tmp_db, app_config):
+    eids = [
+        _seed_entry(tmp_db, feed_id=(i % 2) + 1, uid=f"g-{i}", title=f"Story {i}",
+                    body=f"Body {i}", url=f"https://g.test/{i}", feed_title=f"F{(i % 2) + 1}")
+        for i in range(6)
+    ]
+
+    for mode in ("singleton_twice", "truncated"):
+        reconcile_attempts = 0
+
+        def respond(request, mode=mode):
+            nonlocal reconcile_attempts
+            system, user = [m["content"] for m in json.loads(request.content)["messages"]]
+            if system == SELECT_PROMPT:
+                batch_ids = sorted(map(int, re.findall(r"^\[#(\d+) \|", user, re.M)))
+                data = {"stories": [
+                    {"theme": f"T{i % 3}", "depth": "pulse", "priority": 50, "entry_ids": [eid], "working_angle": f"Angle {eid}"}
+                    for i, eid in enumerate(batch_ids)
+                ]}
+            elif system == RECONCILE_PROMPT:
+                reconcile_attempts += 1
+                if mode == "truncated":
+                    return httpx.Response(200, json={"choices": [{"finish_reason": "length", "message": {"content": "{"}}]})
+                sids = list(map(int, re.findall(r"^\[S(\d+) \|", user, re.M)))
+                data = {"groups": [
+                    {"theme": "AI 与前沿科技", "stories": [{"story_ids": [sids[0]]}]},
+                    {"theme": "国际与时政", "stories": [{"story_ids": [sid]} for sid in sids[1:]]},
+                ]}
+            else:
+                blocks = re.findall(r"=== 选题 \d+ \[entry_ids=(\[[^\]]+\])", user)
+                items = [{"title": f"项 {i}", "summary": "摘要。", "entry_ids": json.loads(raw)} for i, raw in enumerate(blocks, 1)]
+                data = {"groups": [{"theme": "国际与时政", "items": items}]}
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(data, ensure_ascii=False)}}]})
+
+        with tmp_db.transaction() as conn:
+            conn.execute("UPDATE entries SET status = 'inbox', briefed_edition_id = NULL")
+        llm = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(respond))
+        try:
+            res = generate_edition(tmp_db, app_config, llm, PromptLoader(), select_batch_size=3)
+        finally:
+            llm.close()
+        assert res["status"] == "ready"
+        assert res["edition"]["item_count"] == 6
+        assert reconcile_attempts == (2 if mode == "singleton_twice" else 1)
+        assert {eid for eid in eids} == {
+            s["entry_id"] for g in res["edition"]["groups"] for it in g["items"] for s in it["sources"]
+        }

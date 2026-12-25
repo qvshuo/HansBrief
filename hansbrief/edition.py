@@ -6,7 +6,7 @@ import sqlite3
 import threading
 from collections import Counter
 from collections.abc import Callable, Iterator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import batched, islice
 from typing import Annotated, Any, Literal, Self
 
@@ -14,7 +14,11 @@ from pydantic import AfterValidator, BaseModel, Field, ValidationInfo, field_val
 from pydantic_core import PydanticCustomError
 
 from hansbrief.config import (
+    DAILY_LOOKBACK_HOURS,
     EDITION_DEEP_LIMIT,
+    EDITION_MAX_THEMES,
+    EDITION_MIN_THEME_STORIES,
+    EDITION_RECONCILE_MIN_STORIES,
     EDITION_SELECT_BATCH,
     EDITION_WRITE_BATCH,
     EDITION_MEMORY_COUNT,
@@ -55,13 +59,100 @@ class EditorialPlanOutput(BaseModel):
     def check_sources(self, info: ValidationInfo) -> Self:
         ids = [eid for story in self.stories for eid in story.entry_ids]
         ids.extend(item.entry_id for item in self.excluded)
-        if len(set(ids)) != len(ids):
-            raise ValueError("同一来源被重复分配")
+        counts = Counter(ids)
+        dups = sorted(eid for eid, cnt in counts.items() if cnt > 1)
+        if dups:
+            raise PydanticCustomError(
+                "model_feedback",
+                "同一来源被重复分配",
+                {"hint": f"以下文章编号被重复引用：{json_dumps(dups)}，每个编号只能出现一次"},
+            )
         if info.context:
-            if not set(ids) <= info.context["allowed_ids"]:
-                raise ValueError("选题引用了未知文章")
-            if any(item.reason not in info.context["reasons"] for item in self.excluded):
-                raise ValueError("排除原因无效")
+            unknown = sorted(set(ids) - info.context["allowed_ids"])
+            if unknown:
+                raise PydanticCustomError(
+                    "model_feedback",
+                    "选题引用了未知文章",
+                    {"hint": f"以下编号不在本批输入中：{json_dumps(unknown)}，请核对本批文章编号"},
+                )
+            allowed_reasons = info.context["reasons"]
+            if any(item.reason not in allowed_reasons for item in self.excluded):
+                raise PydanticCustomError(
+                    "model_feedback",
+                    "排除原因无效",
+                    {"hint": f"排除原因仅允许：{'、'.join(sorted(allowed_reasons))}"},
+                )
+        return self
+
+
+class ReconciledStory(BaseModel):
+    story_ids: list[int] = Field(min_length=1)
+    priority: int | None = Field(default=None, ge=0, le=100)
+    depth: Literal["deep", "pulse"] | None = None
+    working_angle: str = ""
+
+
+class ReconciledGroup(BaseModel):
+    theme: EditorialText
+    stories: list[ReconciledStory] = Field(min_length=1)
+
+
+class ReconciledPlanOutput(BaseModel):
+    groups: list[ReconciledGroup] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def check_plan(self, info: ValidationInfo) -> Self:
+        if any(not grp.theme.strip() for grp in self.groups):
+            raise PydanticCustomError(
+                "model_feedback",
+                "存在空栏目名",
+                {"hint": "每个分组都必须填写有效的中文栏目名"},
+            )
+        ids = [sid for grp in self.groups for st in grp.stories for sid in st.story_ids]
+        if info.context:
+            expected_count = info.context["expected_count"]
+            expected = Counter(range(1, expected_count + 1))
+            actual = Counter(ids)
+            if actual != expected:
+                missing = sorted((expected - actual).elements())
+                extra = sorted((actual - expected).elements())
+                raise PydanticCustomError(
+                    "model_feedback",
+                    "归并后的选题编号与输入不一致",
+                    {
+                        "hint": f"遗漏的 story_id 为 {json_dumps(missing)}，重复或未知的为 {json_dumps(extra)}。"
+                        "每个输入编号 1..N 必须且只能出现一次"
+                    },
+                )
+        theme_counts: Counter[str] = Counter()
+        for grp in self.groups:
+            theme_counts[grp.theme.strip()] += len(grp.stories)
+        total_stories = sum(theme_counts.values())
+        strict_themes = not info.context or info.context.get("strict_themes", True)
+        if total_stories >= EDITION_RECONCILE_MIN_STORIES and strict_themes:
+            if len(theme_counts) > EDITION_MAX_THEMES:
+                if info.context:
+                    info.context["strict_themes"] = False
+                raise PydanticCustomError(
+                    "model_feedback",
+                    "栏目数量超出上限",
+                    {
+                        "hint": f"当前共有 {len(theme_counts)} 个栏目，请归并到不超过 {EDITION_MAX_THEMES} 个基本层次栏目"
+                    },
+                )
+            if len(theme_counts) > 1:
+                singletons = [name for name, cnt in theme_counts.items() if cnt < EDITION_MIN_THEME_STORIES]
+                if singletons:
+                    if info.context:
+                        info.context["strict_themes"] = False
+                    raise PydanticCustomError(
+                        "model_feedback",
+                        "存在单篇孤立栏目",
+                        {
+                            "hint": f"以下栏目不足 {EDITION_MIN_THEME_STORIES} 条选题：{', '.join(singletons)}。"
+                            "请沿分类层次向上归并到对应的父级基本栏目"
+                        },
+                    )
         return self
 
 
@@ -159,10 +250,28 @@ def _estimate_reading_minutes(lead: str, items: list[dict[str, Any]]) -> int:
     return max(1, round(total_units / _READING_UNITS_PER_MINUTE))
 
 
-def count_unbriefed_entries(db: Database) -> int:
+def _cutoff_iso(now: datetime | None, lookback_hours: int) -> str:
+    return (
+        (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        - timedelta(hours=lookback_hours)
+    ).isoformat(timespec="seconds")
+
+
+def count_unbriefed_entries(
+    db: Database,
+    *,
+    now: datetime | None = None,
+    lookback_hours: int = DAILY_LOOKBACK_HOURS,
+) -> int:
+    cutoff = _cutoff_iso(now, lookback_hours)
     with db.read() as conn:
         row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM entries WHERE status = 'inbox'"
+            """
+            SELECT COUNT(*) AS cnt FROM entries
+            WHERE status = 'inbox'
+              AND (datetime(published_at) IS NULL OR datetime(published_at) >= datetime(?))
+            """,
+            (cutoff,),
         ).fetchone()
     return int(row["cnt"]) if row else 0
 
@@ -235,20 +344,31 @@ def _format_memory_text(memory: list[dict[str, Any]], tz: Any) -> str:
     return "\n".join(lines)
 
 
-def _load_inbox(db: Database) -> list[dict[str, Any]]:
+def _load_inbox(
+    db: Database,
+    *,
+    now: datetime | None = None,
+    lookback_hours: int = DAILY_LOOKBACK_HOURS,
+) -> list[dict[str, Any]]:
+    cutoff = _cutoff_iso(now, lookback_hours)
     with db.read() as conn:
-        return [dict(row) for row in conn.execute(
-            """
-            SELECT e.id, e.feed_id, e.feed_title, e.url, e.raw_title, e.zh_title,
-                   substr(e.plain_text, 1, 420) AS snippet, length(e.plain_text) AS chars,
-                   e.fulltext_status, e.published_at, f.fetch_fulltext
-            FROM entries e JOIN feeds f ON f.feed_id = e.feed_id
-            WHERE e.status = 'inbox'
-            ORDER BY row_number() OVER (
-                PARTITION BY e.feed_id ORDER BY e.published_at DESC, e.id DESC
-            ), e.published_at DESC, e.id DESC
-            """
-        )]
+        return [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT e.id, e.feed_id, e.feed_title, e.url, e.raw_title, e.zh_title,
+                       substr(e.plain_text, 1, 420) AS snippet, length(e.plain_text) AS chars,
+                       e.fulltext_status, e.published_at, f.fetch_fulltext
+                FROM entries e JOIN feeds f ON f.feed_id = e.feed_id
+                WHERE e.status = 'inbox'
+                  AND (datetime(e.published_at) IS NULL OR datetime(e.published_at) >= datetime(?))
+                ORDER BY row_number() OVER (
+                    PARTITION BY e.feed_id ORDER BY datetime(e.published_at) DESC, e.id DESC
+                ), datetime(e.published_at) DESC, e.id DESC
+                """,
+                (cutoff,),
+            )
+        ]
 
 
 def _selection_batches(rows: list[dict[str, Any]], size: int) -> Iterator[tuple[dict[str, Any], ...]]:
@@ -313,6 +433,80 @@ def _format_select_prompt(
     )
 
 
+def _needs_reconcile(stories: list[PlannedStory], select_batches: int) -> bool:
+    if len(stories) < 2:
+        return False
+    if select_batches > 1:
+        return True
+    if len(stories) < EDITION_RECONCILE_MIN_STORIES:
+        return False
+    theme_counts = Counter(story.theme.strip() or "其他" for story in stories)
+    return len(theme_counts) > EDITION_MAX_THEMES or (
+        len(theme_counts) > 1 and min(theme_counts.values()) < EDITION_MIN_THEME_STORIES
+    )
+
+
+def _format_reconcile_prompt(
+    stories: list[PlannedStory],
+    pool_by_id: dict[int, dict[str, Any]],
+    cap: int,
+) -> str:
+    title_cap = max(40, cap // 2)
+    blocks: list[str] = []
+    for idx, st in enumerate(stories, 1):
+        feeds = list(dict.fromkeys((pool_by_id[eid]["feed_title"] or "RSS") for eid in st.entry_ids))
+        hdr = (
+            f"[S{idx} | theme={st.theme} "
+            f"| depth={st.depth} | priority={st.priority} | {'、'.join(feeds[:3])}]"
+        )
+        titles = [
+            f"标题：{_RE_MULTI_WS.sub(' ', (pool_by_id[eid]['zh_title'] or pool_by_id[eid]['raw_title'] or '')).strip()[:title_cap]}"
+            for eid in st.entry_ids[:3]
+        ]
+        if len(st.entry_ids) > 3:
+            titles.append(f"其余 {len(st.entry_ids) - 3} 篇来源略")
+        angle = _RE_MULTI_WS.sub(" ", st.working_angle).strip()
+        if angle:
+            detail = f"摘要：{angle[:cap]}"
+        else:
+            snippet = _RE_MULTI_WS.sub(" ", pool_by_id[st.entry_ids[0]]["snippet"] or "").strip()
+            detail = f"摘要：{snippet[:cap]}" if snippet else ""
+        parts = [hdr, *titles]
+        if detail:
+            parts.append(detail)
+        blocks.append("\n".join(parts))
+    return f"待归并候选选题（共 {len(stories)} 条，编号 S1..S{len(stories)}）：\n\n" + "\n\n".join(blocks)
+
+
+def _apply_reconcile(
+    stories: list[PlannedStory],
+    reconciled: ReconciledPlanOutput,
+) -> list[PlannedStory]:
+    merged: list[PlannedStory] = []
+    for group in reconciled.groups:
+        theme = group.theme.strip()
+        for item in group.stories:
+            members = [stories[sid - 1] for sid in item.story_ids]
+            entry_ids = list(dict.fromkeys(eid for m in members for eid in m.entry_ids))
+            priority = item.priority if item.priority is not None else max(m.priority for m in members)
+            depth = item.depth or ("deep" if any(m.depth == "deep" for m in members) else "pulse")
+            prior_edition_id = next((m.prior_edition_id for m in members if m.prior_edition_id is not None), None)
+            angle = item.working_angle.strip() or "；".join(
+                dict.fromkeys(m.working_angle.strip() for m in members if m.working_angle.strip())
+            )
+            merged.append(
+                PlannedStory(
+                    theme=theme,
+                    priority=priority,
+                    depth=depth,
+                    entry_ids=entry_ids,
+                    prior_edition_id=prior_edition_id,
+                    working_angle=angle,
+                )
+            )
+    return merged
+
+
 def _format_write_prompt(
     ref_memory_text: str,
     stories: tuple[PlannedStory, ...],
@@ -360,10 +554,11 @@ def generate_edition(
     select_batch_size: int = EDITION_SELECT_BATCH,
     write_batch_size: int = EDITION_WRITE_BATCH,
     memory_editions: int = EDITION_MEMORY_COUNT,
+    lookback_hours: int = DAILY_LOOKBACK_HOURS,
 ) -> dict[str, Any]:
     now_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     tz = get_zoneinfo(config.edition.timezone)
-    rows = _load_inbox(db)
+    rows = _load_inbox(db, now=now_dt, lookback_hours=lookback_hours)
     if not rows:
         return {"status": "empty", "pool_count": 0, "edition": None}
 
@@ -393,9 +588,11 @@ def generate_edition(
 
     stories: list[PlannedStory] = []
     excluded: list[Exclusion] = []
+    select_batches = 0
     if on_progress:
         on_progress("select", "整理稿件中")
     for batch in _selection_batches(rows, select_batch_size):
+        select_batches += 1
         for plan in _complete_batch(batch, select, 420):
             stories.extend(plan.stories)
             excluded.extend(plan.excluded)
@@ -413,6 +610,32 @@ def generate_edition(
         with db.transaction() as conn:
             _retire_entries(conn, archived_ids)
         return {"status": "no_signal", "pool_count": len(rows), "edition": None}
+
+    if _needs_reconcile(stories, select_batches):
+        if on_progress:
+            on_progress("select", "归并选题中")
+        reconcile_prompt = prompts.get("editorial_reconcile")
+        cap = 180
+        while True:
+            try:
+                reconciled, _ = llm.complete_json(
+                    task_name="editorial_reconcile",
+                    system_prompt=reconcile_prompt.content,
+                    prompt_version=reconcile_prompt.version,
+                    schema_cls=ReconciledPlanOutput,
+                    user_prompt=_format_reconcile_prompt(stories, pool, cap),
+                    context={"expected_count": len(stories), "strict_themes": True},
+                )
+                stories = _apply_reconcile(stories, reconciled)
+                break
+            except LLMContextLengthError:
+                if cap <= 45:
+                    logger.warning("全局归并上下文过长，沿用初选结果继续")
+                    break
+                cap //= 2
+            except LLMLengthError:
+                logger.warning("全局归并输出被截断，沿用初选结果继续")
+                break
 
     stories.sort(key=lambda story: (story.depth == "deep", story.priority), reverse=True)
     for index, story in enumerate(stories):
@@ -475,8 +698,9 @@ def _hydrate_and_rank(
     by_theme: dict[str, list[dict[str, Any]]] = {}
 
     for grp in (group for draft in drafts for group in draft.groups):
-        theme = grp.theme or "本期动态"
         for it in grp.items:
+            story = story_by_entry[it.entry_ids[0]]
+            theme = (story.theme if story.theme and story.theme != "简讯" else "") or grp.theme or "本期动态"
             sources = []
             for eid in it.entry_ids:
                 src_row = pool_by_id[eid]
@@ -494,7 +718,6 @@ def _hydrate_and_rank(
             sources.sort(key=lambda s: s.get("published_at") or "", reverse=True)
             feed_titles = list({src["feed_id"]: src["feed_title"] for src in sources}.values())
             item_title = it.title or sources[0]["title"]
-            story = story_by_entry[it.entry_ids[0]]
             depth = story.depth
             prior_id = story.prior_edition_id
             prior_no = memory_by_id[prior_id]["edition_no"] if prior_id is not None else None

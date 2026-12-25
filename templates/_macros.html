@@ -12,7 +12,7 @@
   <span class="hb-tabular">{{ src.published_at | local_dt }}</span>
   {% if is_multi_feed %}<span>{% if src.feed_id and not src.unavailable %}<a href="/entries?feed_id={{ src.feed_id }}" class="hb-source-link">{{ src.feed_title }}</a>{% else %}{{ src.feed_title }}{% endif %}</span>{% endif %}
   {% if src.url %}
-  <a href="{{ src.url }}" target="_blank" rel="noopener noreferrer">{{ src.title }} ↗</a>
+  <a href="{{ src.url }}" target="_blank" rel="noopener noreferrer">{{ src.title }}&nbsp;↗</a>
   {% else %}
   <span>{{ src.title }}</span>
   {% endif %}

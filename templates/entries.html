@@ -6,7 +6,6 @@
       <h1 class="hb-h1">文章</h1>
       <div class="hb-meta">
         <span>共 {{ total }} 篇</span>
-        <span class="hb-dot">待编 {{ inbox_count }} 篇</span>
         {% if active_feed %}
         <span class="hb-dot hb-break">{{ active_feed.title or active_feed.feed_url }}</span>
         <span class="hb-dot"><a href="/entries" class="hb-source-link">查看全部</a></span>
@@ -25,7 +24,7 @@
       </div>
       <h2 class="hb-list-title"><a href="/entries/{{ e.id }}">{{ e.zh_title or e.raw_title }}</a></h2>
       {% if e.excerpt %}<p class="hb-excerpt">{{ e.excerpt }}</p>{% endif %}
-      {% if e.url %}<a href="{{ e.url }}" target="_blank" rel="noopener noreferrer" class="hb-muted hb-small hb-source-link">阅读原文 ↗</a>{% endif %}
+      {% if e.url %}<a href="{{ e.url }}" target="_blank" rel="noopener noreferrer" class="hb-muted hb-small hb-source-link">阅读原文&nbsp;↗</a>{% endif %}
     </article>
     {% endfor %}
   </div>

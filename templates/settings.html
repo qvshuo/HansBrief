@@ -71,7 +71,7 @@
     <section class="hb-settings-section">
       <div class="hb-settings-head">
         <h2 id="heading-editorial-excludes">日报排除规则</h2>
-        <span id="hb-excludes-count" class="hb-caption hb-muted"{% if not config.editorial.excludes %} hidden{% endif %}>{{ config.editorial.excludes | length }} 条</span>
+        <span id="hb-excludes-count" class="hb-caption hb-muted hb-tabular"{% if not config.editorial.excludes %} hidden{% endif %}>{{ config.editorial.excludes | length }} 条</span>
       </div>
       <div class="hb-stack-4">
         <textarea id="editorial-excludes" rows="4" class="textarea" aria-labelledby="heading-editorial-excludes" placeholder="每行一条，仅影响日报，文章仍会保留">{{ config.editorial.excludes | join('\n') }}</textarea>

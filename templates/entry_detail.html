@@ -60,7 +60,7 @@
       {% endif %}
       {% if show_entry_actions %}
       <div class="hb-row">
-        <a href="{{ entry.url }}" target="_blank" rel="noopener noreferrer" class="btn" data-variant="outline">阅读原文 ↗</a>
+        <a href="{{ entry.url }}" target="_blank" rel="noopener noreferrer" class="btn" data-variant="outline">阅读原文&nbsp;↗</a>
         <button type="button" class="btn" data-variant="outline" data-action="fetch-fulltext" data-entry-id="{{ entry.id }}">获取全文</button>
       </div>
       {% endif %}
@@ -73,7 +73,7 @@
     <div role="tabpanel" id="entry-panel-summary" aria-labelledby="entry-tab-summary" {% if default_tab != 'summary' %}hidden{% endif %} class="hb-stack-6">
       {% if story.delta_note %}
       <p class="hb-delta">
-        <strong>{% if story.prior_edition_id %}<a href="/editions/{{ story.prior_edition_id }}">延续第 {{ story.prior_edition_no }} 期</a>{% else %}进展{% endif %}：</strong>{{ story.delta_note }}
+        <strong>{% if story.prior_edition_id %}<a href="/editions/{{ story.prior_edition_id }}">延续第&nbsp;{{ story.prior_edition_no }}&nbsp;期</a>{% else %}进展{% endif %}：</strong>{{ story.delta_note }}
       </p>
       {% endif %}
       {% if story.summary %}
@@ -128,7 +128,7 @@
               </div>
               <div class="hb-row hb-row-tight">
                 {% if se.url %}
-                <a href="{{ se.url }}" target="_blank" rel="noopener noreferrer" class="btn" data-variant="ghost" data-size="sm">阅读原文 ↗</a>
+                <a href="{{ se.url }}" target="_blank" rel="noopener noreferrer" class="btn" data-variant="ghost" data-size="sm">阅读原文&nbsp;↗</a>
                 <button type="button" class="btn" data-variant="ghost" data-size="sm" data-action="fetch-fulltext" data-entry-id="{{ se.id }}">获取全文</button>
                 {% endif %}
               </div>
