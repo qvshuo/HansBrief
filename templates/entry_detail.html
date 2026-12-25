@@ -2,8 +2,17 @@
 {% from "_macros.html" import feed_source_links, timeline_node %}
 {% block content %}
 {% set is_multi_source = source_entries | length > 1 %}
-{% set show_view_tabs = story or has_translatable %}
-{% set default_tab = 'summary' if story else ('translation' if has_translatable else 'original') %}
+{% set show_view_tabs = story or translatable %}
+{% macro original_content(source) %}
+  {% if source.safe_content_html %}
+    {{ source.safe_content_html | safe }}
+  {% elif source.plain_text %}
+    <p class="hb-pre-line">{{ source.plain_text }}</p>
+  {% else %}
+    <p class="hb-muted">订阅源未提供正文。{% if source.url %}可尝试获取全文。{% endif %}</p>
+  {% endif %}
+{% endmacro %}
+{% set default_tab = 'summary' if story else ('translation' if translatable else 'original') %}
 <article class="hb-stack-6">
   <header class="hb-stack-4">
     <a href="{{ '/editions/' ~ entry.briefed_edition_id if entry.briefed_edition_id else '/entries' }}" class="hb-back-link" data-action="nav-back">
@@ -39,7 +48,7 @@
           {% if story %}
           <button type="button" role="tab" id="entry-tab-summary" aria-controls="entry-panel-summary" aria-selected="{{ 'true' if default_tab == 'summary' else 'false' }}" tabindex="{{ '0' if default_tab == 'summary' else '-1' }}">摘要</button>
           {% endif %}
-          {% if has_translatable %}
+          {% if translatable %}
           <button type="button" role="tab" id="entry-tab-translation" aria-controls="entry-panel-translation" aria-selected="{{ 'true' if default_tab == 'translation' else 'false' }}" tabindex="{{ '0' if default_tab == 'translation' else '-1' }}">译文</button>
           {% endif %}
           <button type="button" role="tab" id="entry-tab-original" aria-controls="entry-panel-original" aria-selected="{{ 'true' if default_tab == 'original' else 'false' }}" tabindex="{{ '0' if default_tab == 'original' else '-1' }}">{% if is_multi_source %}原文（{{ source_entries | length }}）{% else %}原文{% endif %}</button>
@@ -104,7 +113,7 @@
     </div>
     {% endif %}
 
-    <div role="tabpanel" id="entry-panel-original" aria-labelledby="entry-tab-original" {% if default_tab != 'original' %}hidden{% endif %}>
+    <div id="entry-panel-original"{% if show_view_tabs %} role="tabpanel" aria-labelledby="entry-tab-original"{% endif %} {% if default_tab != 'original' %}hidden{% endif %}>
       {% if is_multi_source %}
       <div class="hb-source-list">
         {% for se in source_entries %}
@@ -127,54 +136,41 @@
             <h3 class="hb-source-title">{{ se.zh_title or se.raw_title }}</h3>
           </header>
           <div id="original-content-box-{{ se.id }}" class="typeset">
-            {% if se.safe_content_html %}
-            {{ se.safe_content_html | safe }}
-            {% else %}
-            <p class="hb-pre-line">{{ se.plain_text }}</p>
-            {% endif %}
+            {{ original_content(se) }}
           </div>
         </section>
         {% endfor %}
       </div>
       {% else %}
       <div id="original-content-box" class="typeset">
-        {% if entry.safe_content_html %}
-        {{ entry.safe_content_html | safe }}
-        {% else %}
-        <p class="hb-pre-line">{{ entry.plain_text }}</p>
-        {% endif %}
+        {{ original_content(entry) }}
       </div>
       {% endif %}
     </div>
 
-    {% if has_translatable %}
+    {% if translatable %}
     <div role="tabpanel" id="entry-panel-translation" aria-labelledby="entry-tab-translation" {% if default_tab != 'translation' %}hidden{% endif %}>
-      {% if is_multi_source %}
-      <div class="hb-source-list">
-        {% for se in source_entries if se.language != 'zh' %}
+      <div{% if is_multi_source %} class="hb-source-list"{% endif %}>
+        {% for se in translatable %}
         <section class="hb-stack-3">
-          <div class="hb-source-head">
-            <div class="hb-meta">
-              <span>{% if se.feed_id %}<a href="/entries?feed_id={{ se.feed_id }}" class="hb-source-link">{{ se.feed_title or "RSS" }}</a>{% else %}{{ se.feed_title or "RSS" }}{% endif %}</span>
-              <span class="hb-dot">{{ se.published_at | local_dt }}</span>
-            </div>
+          {% if is_multi_source %}
+          <div class="hb-meta">
+            <span>{% if se.feed_id %}<a href="/entries?feed_id={{ se.feed_id }}" class="hb-source-link">{{ se.feed_title or "RSS" }}</a>{% else %}{{ se.feed_title or "RSS" }}{% endif %}</span>
+            <span class="hb-dot">{{ se.published_at | local_dt }}</span>
           </div>
           <h3 class="hb-source-title">{{ se.zh_title or se.raw_title }}</h3>
-          <div id="full-translation-box-{{ se.id }}" class="typeset" {% if not se.safe_translation_html %}hidden{% endif %}>{{ se.safe_translation_html | safe }}</div>
-          <div id="translation-empty-hint-{{ se.id }}" {% if se.safe_translation_html %}hidden{% endif %}>
+          {% endif %}
+          {% if se.safe_translation_html %}
+          <div class="typeset">{{ se.safe_translation_html | safe }}</div>
+          {% else %}
+          <div>
             {% set is_tr = se.id in translating_ids %}
-            <button type="button" class="btn" data-variant="outline" data-size="sm" data-action="translate-full" data-entry-id="{{ se.id }}" {% if is_tr %}data-translating="true" disabled{% endif %}>{{ '翻译中…' if is_tr else '生成译文' }}</button>
+            <button type="button" class="btn" data-variant="outline" {% if is_multi_source %}data-size="sm" {% endif %}data-action="translate-full" data-entry-id="{{ se.id }}" {% if is_tr %}disabled{% endif %}>{{ '翻译中…' if is_tr else '生成译文' }}</button>
           </div>
+          {% endif %}
         </section>
         {% endfor %}
       </div>
-      {% else %}
-      <div id="full-translation-box" class="typeset" {% if not entry.safe_translation_html %}hidden{% endif %}>{{ entry.safe_translation_html | safe }}</div>
-      <div id="translation-empty-hint" {% if entry.safe_translation_html %}hidden{% endif %}>
-        {% set is_tr = entry.id in translating_ids %}
-        <button type="button" class="btn" data-variant="outline" data-action="translate-full" data-entry-id="{{ entry.id }}" {% if is_tr %}data-translating="true" disabled{% endif %}>{{ '翻译中…' if is_tr else '生成译文' }}</button>
-      </div>
-      {% endif %}
     </div>
     {% endif %}
   </div>

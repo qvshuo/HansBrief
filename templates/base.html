@@ -48,19 +48,6 @@
     {% block content %}{% endblock %}
   </main>
 
-  <dialog id="hb-confirm-dialog" class="alert-dialog" aria-labelledby="hb-confirm-title">
-    <div>
-      <header>
-        <h2 id="hb-confirm-title">确认</h2>
-        <p id="hb-confirm-message"></p>
-      </header>
-      <footer>
-        <button type="button" class="btn" data-variant="outline" id="hb-confirm-cancel" data-confirm-answer="false">取消</button>
-        <button type="button" class="btn" id="hb-confirm-ok" data-confirm-answer="true">确认</button>
-      </footer>
-    </div>
-  </dialog>
-
   <ol id="toaster" class="toaster" role="list" aria-label="通知"></ol>
 
   <script src="/static/vendor/basecoat.min.js" defer></script>

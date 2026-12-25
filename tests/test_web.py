@@ -258,7 +258,15 @@ def test_entries_and_entry_detail_tabs(tmp_path: Path, tmp_config_path: Path) ->
 
         zh_page = client.get(f"/entries/{zh_id}")
         assert 'role="tablist"' not in zh_page.text
+        assert 'role="tabpanel"' not in zh_page.text
         assert 'data-action="translate-full"' not in zh_page.text
+
+        with app.state.db.transaction() as conn:
+            conn.execute("UPDATE entries SET raw_content_html = '', plain_text = '' WHERE id = ?", (en_id,))
+        empty_page = client.get(f"/entries/{en_id}")
+        assert "订阅源未提供正文" in empty_page.text
+        assert 'data-action="fetch-fulltext"' in empty_page.text
+        assert 'data-action="translate-full"' not in empty_page.text
 
 
 def test_feeds_crud_opml_and_table_layout(tmp_path: Path, tmp_config_path: Path) -> None:

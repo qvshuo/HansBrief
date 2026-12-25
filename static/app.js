@@ -43,30 +43,16 @@
     }
   }
 
-  function confirmDialog({ title = "确认", message = "", confirmText = "确认", danger = false } = {}) {
+  function confirmDelete(title) {
     const dlg = $("hb-confirm-dialog");
-    if (!dlg) return Promise.resolve(false);
-    $("hb-confirm-title").textContent = title;
-    $("hb-confirm-message").textContent = message;
-    const okBtn = $("hb-confirm-ok");
-    okBtn.textContent = confirmText;
-    danger ? okBtn.setAttribute("data-variant", "destructive") : okBtn.removeAttribute("data-variant");
-    return new Promise((resolve) => {
-      const done = (res) => {
-        dlg.removeEventListener("click", onClick);
-        dlg.removeEventListener("cancel", onCancel);
-        if (dlg.open) dlg.close();
-        resolve(res);
-      };
-      const onClick = (e) => {
-        const b = e.target.closest("[data-confirm-answer]");
-        if (b) done(b.dataset.confirmAnswer === "true");
-      };
-      const onCancel = (e) => { e.preventDefault(); done(false); };
-      dlg.addEventListener("click", onClick);
-      dlg.addEventListener("cancel", onCancel);
+    $("hb-confirm-message").textContent = `将删除「${title}」及其已收录的文章，此操作无法撤销。`;
+    return new Promise(resolve => {
+      dlg.addEventListener("close", () => {
+        const confirmed = dlg.returnValue === "delete";
+        dlg.returnValue = "";
+        resolve(confirmed);
+      }, { once: true });
       dlg.showModal();
-      $("hb-confirm-cancel")?.focus();
     });
   }
 
@@ -106,16 +92,13 @@
     });
   }
 
-  let editionPoller = null;
+  let pollingEdition = false;
 
-  function createPoller(fn, intervalMs) {
-    let timer = null;
-    const stop = () => { if (timer) { clearInterval(timer); timer = null; } };
-    return {
-      running: () => timer !== null,
-      start: () => { if (!timer) timer = setInterval(fn, intervalMs); },
-      stop,
-    };
+  async function pollUntilDone(intervalMs, check) {
+    while (true) {
+      await new Promise(resolve => setTimeout(resolve, intervalMs));
+      if (!document.hidden && await check()) return;
+    }
   }
 
   function setRefreshBtn(btn, busy) {
@@ -127,8 +110,6 @@
     lbl ? (lbl.textContent = text) : (btn.textContent = text);
   }
 
-  let editionVisibilityHandler = null;
-
   function setEditionBusy(head, btn, stageEl, busy, stageText = "") {
     if (head) head.dataset.busy = busy ? "true" : "false";
     setRefreshBtn(btn, busy);
@@ -139,16 +120,9 @@
   }
 
   function pollEdition(head, btn, stageEl) {
-    if (editionPoller?.running()) return;
-    const stopAll = () => {
-      editionPoller?.stop();
-      if (editionVisibilityHandler) {
-        document.removeEventListener("visibilitychange", editionVisibilityHandler);
-        editionVisibilityHandler = null;
-      }
-    };
-    const tick = async () => {
-      if (document.hidden) return;
+    if (pollingEdition) return;
+    pollingEdition = true;
+    pollUntilDone(1000, async () => {
       const res = await requestJSON("GET", "/api/status");
       if (!res.ok) return;
       const st = res.data;
@@ -156,7 +130,7 @@
         setEditionBusy(head, btn, stageEl, true, st.stage || "刷新订阅…");
         return;
       }
-      stopAll();
+      pollingEdition = false;
       if (st.last_error && st.last_result === "edition_error") {
         setEditionBusy(head, btn, stageEl, false);
         notify(st.last_error, "error");
@@ -171,18 +145,16 @@
         setEditionBusy(head, btn, stageEl, false);
         if (st.last_result === "sync_error") notify(st.last_error || "刷新失败", "error");
       }
-    };
-    editionPoller = createPoller(tick, 1000);
-    editionVisibilityHandler = () => {
-      if (!document.hidden) tick();
-    };
-    document.addEventListener("visibilitychange", editionVisibilityHandler);
-    editionPoller.start();
+      return true;
+    });
   }
 
-  const translationPollers = new Map();
-
-  function applyTranslatedTitle(zhTitle) {
+  function showTranslation(btn, data) {
+    const box = document.createElement("div");
+    box.className = "typeset";
+    box.innerHTML = data.safe_translation_html;
+    btn.replaceWith(box);
+    const zhTitle = data.zh_title;
     if (!zhTitle || document.querySelector(".hb-source-list") || $("entry-panel-summary")) return;
     const h1 = $("entry-page-title");
     const sub = $("entry-page-subtitle");
@@ -190,37 +162,17 @@
     if (sub) sub.hidden = sub.textContent.trim() === zhTitle;
   }
 
-  function watchTranslation(eid) {
-    const key = String(eid);
-    if (translationPollers.has(key)) return;
-    const box = $(`full-translation-box-${eid}`) || $("full-translation-box");
-    const hint = $(`translation-empty-hint-${eid}`) || $("translation-empty-hint");
-    const btn = document.querySelector(`[data-action='translate-full'][data-entry-id='${eid}']`);
-    if (!box) return;
-    const poller = createPoller(async () => {
-      if (document.hidden) return;
-      const res = await requestJSON("GET", `/api/entries/${eid}/translation`);
-      if (!res.ok) return;
-      if (res.data.ready) {
-        poller.stop();
-        translationPollers.delete(key);
-        box.innerHTML = res.data.safe_translation_html || "";
-        box.hidden = false;
-        if (hint) hint.hidden = true;
-        applyTranslatedTitle(res.data.zh_title || "");
-        if (btn) { btn.disabled = false; btn.textContent = "生成译文"; delete btn.dataset.translating; }
-        return;
+  function watchTranslation(btn) {
+    pollUntilDone(1500, async () => {
+      const res = await requestJSON("GET", `/api/entries/${btn.dataset.entryId}/translation`);
+      if (res.ok && res.data.translating && !res.data.ready) return;
+      if (res.ok && res.data.ready) showTranslation(btn, res.data);
+      else {
+        btn.disabled = false;
+        btn.textContent = "生成译文";
       }
-      if (res.data.translating) {
-        if (btn) { btn.disabled = true; btn.textContent = "翻译中…"; btn.dataset.translating = "true"; }
-        return;
-      }
-      poller.stop();
-      translationPollers.delete(key);
-      if (btn) { btn.disabled = false; btn.textContent = "生成译文"; delete btn.dataset.translating; }
-    }, 1500);
-    translationPollers.set(key, poller);
-    poller.start();
+      return true;
+    });
   }
 
   function initActions() {
@@ -262,15 +214,9 @@
       const transBtn = e.target.closest("[data-action='translate-full']");
       if (transBtn) {
         const eid = transBtn.dataset.entryId;
-        const box = $(`full-translation-box-${eid}`) || $("full-translation-box");
-        const hint = $(`translation-empty-hint-${eid}`) || $("translation-empty-hint");
         const res = await withBusy(transBtn, "翻译中…", () => postJSON(`/api/entries/${eid}/translate`, {}));
-        if (res.ok && box) {
-          box.innerHTML = res.data.safe_translation_html || res.data.translation || "";
-          box.hidden = false;
-          if (hint) hint.hidden = true;
-          applyTranslatedTitle(res.data.zh_title || "");
-        } else notify(res.data.error || "未能生成译文，请稍后重试", "error");
+        if (res.ok && res.data.safe_translation_html) showTranslation(transBtn, res.data);
+        else notify(res.data.error || "未能生成译文，请稍后重试", "error");
         return;
       }
 
@@ -281,7 +227,11 @@
           if (res.data.feeds_failed) notify("刷新异常", "error");
           else if (res.data.inserted > 0) notify(`已刷新，新增 ${res.data.inserted} 篇文章`, "success");
           else notify("已是最新", "info");
-          if (res.data.inserted > 0 || res.data.feeds_failed > 0) setTimeout(() => location.reload(), 900);
+          if (res.data.inserted || res.data.feeds_failed || syncBtn.closest("tr").querySelector(".hb-feed-error")) {
+            setTimeout(() => {
+              if (!document.querySelector("dialog[open]")) location.reload();
+            }, 900);
+          }
         } else notify(res.data.error || "刷新失败", "error");
         return;
       }
@@ -301,8 +251,7 @@
 
       const delBtn = e.target.closest("[data-action='delete-feed']");
       if (delBtn) {
-        const ok = await confirmDialog({ title: "删除订阅", message: `将删除「${delBtn.dataset.feedTitle || "该订阅"}」及其已收录的文章，此操作无法撤销。`, confirmText: "删除", danger: true });
-        if (!ok) return;
+        if (!await confirmDelete(delBtn.dataset.feedTitle)) return;
         delBtn.disabled = true;
         const res = await requestJSON("DELETE", `/api/feeds/${delBtn.dataset.feedId}`);
         if (res.ok) location.reload();
@@ -314,23 +263,20 @@
     document.addEventListener("change", async (e) => {
       const ed = e.target.closest(".select[data-action='switch-edition']");
       if (ed) { const id = readSelectValue(ed, e); if (id) location.href = `/editions/${encodeURIComponent(id)}`; return; }
-      const ft = e.target.closest("[data-action='feed-fulltext']");
-      if (ft) {
-        const fetchFulltext = ft.checked;
-        ft.disabled = true;
-        const res = await requestJSON("PATCH", `/api/feeds/${ft.dataset.feedId}`, { fetch_fulltext: fetchFulltext });
-        ft.disabled = false;
-        if (!res.ok) { ft.checked = !fetchFulltext; notify(res.data.error || "更新失败", "error"); }
-        return;
-      }
-      const tg = e.target.closest("[data-action='feed-enabled']");
-      if (tg) {
-        const enabled = tg.checked;
-        tg.disabled = true;
-        const res = await requestJSON("PATCH", `/api/feeds/${tg.dataset.feedId}`, { enabled });
-        tg.disabled = false;
-        if (!res.ok) { tg.checked = !enabled; notify(res.data.error || "更新失败", "error"); }
-        else { const row = tg.closest("tr"); if (row) row.dataset.enabled = String(enabled); }
+      const toggle = e.target.closest(".hb-feed-switch input");
+      if (!toggle) return;
+      const checked = toggle.checked;
+      toggle.disabled = true;
+      const res = await requestJSON("PATCH", `/api/feeds/${toggle.dataset.feedId}`, { [toggle.name]: checked });
+      toggle.disabled = false;
+      if (!res.ok) {
+        toggle.checked = !checked;
+        notify(res.data.error || "更新失败", "error");
+      } else if (toggle.name === "enabled") {
+        toggle.closest("tr").dataset.enabled = String(checked);
+        const count = document.querySelectorAll("tr[data-enabled=false]").length;
+        $("hb-paused").textContent = `已暂停 ${count} 个`;
+        $("hb-paused").hidden = !count;
       }
     });
   }
@@ -469,24 +415,13 @@
     });
 
     const syncAllBtn = $("btn-sync-all-feeds");
-    let syncAllPoller = null;
-    const pollSyncAll = (btn) => {
-      if (!btn || syncAllPoller?.running()) return;
-      const label = btn.querySelector(".hb-btn-label");
-      btn.disabled = true;
-      btn.dataset.busy = "true";
-      if (label) label.textContent = "刷新中…";
-      syncAllPoller = createPoller(async () => {
-        if (document.hidden) return;
-        const st = await requestJSON("GET", "/api/status");
-        if (st.ok && st.data.state === "idle" && !document.querySelector("dialog[open]")) {
-          syncAllPoller.stop();
-          location.reload();
-        }
-      }, 1200);
-      syncAllPoller.start();
-    };
-    if (syncAllBtn?.dataset.busy === "true") pollSyncAll(syncAllBtn);
+    const pollSyncAll = () => pollUntilDone(1200, async () => {
+      const st = await requestJSON("GET", "/api/status");
+      if (!st.ok || st.data.state !== "idle" || document.querySelector("dialog[open]")) return;
+      location.reload();
+      return true;
+    });
+    if (syncAllBtn?.dataset.busy === "true") pollSyncAll();
 
     syncAllBtn?.addEventListener("click", async () => {
       const label = syncAllBtn.querySelector(".hb-btn-label");
@@ -502,7 +437,7 @@
         return;
       }
       if (res.ok && !res.data.started) { location.reload(); return; }
-      pollSyncAll(syncAllBtn);
+      pollSyncAll();
     });
 
     const dz = $("hb-opml-dropzone"), fi = $("opml-file-input"), fl = $("hb-opml-file-label");
@@ -680,9 +615,7 @@
       postJSON("/api/status/dismiss").catch(() => {});
     }
     if (btn?.dataset.busy === "true") pollEdition(head, btn, stageEl);
-    document.querySelectorAll("[data-action='translate-full'][data-translating='true']").forEach((b) => {
-      if (b.dataset.entryId) watchTranslation(b.dataset.entryId);
-    });
+    document.querySelectorAll("[data-action='translate-full']:disabled").forEach(watchTranslation);
     initDigestReading();
     initFeedsPage();
     initSettingsPage();
@@ -693,6 +626,6 @@
     const h = $("hb-edition-head");
     const b = document.querySelector("[data-action='generate-edition']");
     const s = $("hb-progress-stage");
-    if (b && b.disabled && !editionPoller?.running()) setEditionBusy(h, b, s, false);
+    if (b && b.disabled && !pollingEdition) setEditionBusy(h, b, s, false);
   });
 })();

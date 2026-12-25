@@ -488,7 +488,12 @@ def _register_pages(app: FastAPI) -> None:
             _resolve_story_links(story, set(entries))
             source_entries = [entries[s["entry_id"]] for s in story["sources"] if not s["unavailable"]]
 
-        has_translatable = any(se.get("language") != "zh" for se in source_entries)
+        translatable = [
+            source
+            for source in source_entries
+            if source["language"] != "zh"
+            and (source["plain_text"] or source["safe_content_html"] or source["safe_translation_html"])
+        ]
         translating_ids = get_translating_entry_ids(db)
         return templates.TemplateResponse(
             request,
@@ -499,7 +504,7 @@ def _register_pages(app: FastAPI) -> None:
                 "entry": entry_data,
                 "story": story,
                 "source_entries": source_entries,
-                "has_translatable": has_translatable,
+                "translatable": translatable,
                 "translating_ids": translating_ids,
             },
         )

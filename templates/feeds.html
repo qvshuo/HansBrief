@@ -6,12 +6,12 @@
       <h1 class="hb-h1">订阅</h1>
       <div class="hb-meta">
         <span>共 {{ total_feeds }} 个</span>
-        {% if disabled_count %}<span class="hb-dot">已暂停 {{ disabled_count }}</span>{% endif %}
+        <span class="hb-dot" id="hb-paused"{% if not disabled_count %} hidden{% endif %}>已暂停 {{ disabled_count }} 个</span>
         {% if error_count %}<span class="hb-dot hb-danger">{{ error_count }} 个异常</span>{% endif %}
         {% if total_feeds and sync_state.last_sync_at %}<span class="hb-dot">上次刷新 {{ sync_state.last_sync_at | local_dt }}</span>{% endif %}
       </div>
     </div>
-    <div class="hb-row">
+    <div class="hb-row hb-feed-actions">
       <button type="button" class="btn hb-btn-refresh" data-variant="outline" id="btn-sync-all-feeds" data-busy="{{ 'true' if syncing else 'false' }}" {% if syncing %}disabled{% endif %}>
         <svg class="hb-spin-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 12a9 9 0 1 1-2.64-6.36" />
@@ -40,7 +40,7 @@
       <tbody>
         {% for f in feeds %}
         <tr data-feed-row="{{ f.feed_id }}" data-enabled="{{ 'true' if f.enabled else 'false' }}">
-          <td class="hb-cell-wrap">
+          <td class="hb-cell-wrap hb-break">
             <div class="hb-stack-1">
               <div class="hb-feed-name hb-row hb-row-tight">
                 <a href="/entries?feed_id={{ f.feed_id }}" class="hb-source-link">{{ f.title or f.feed_url }}</a>
@@ -50,16 +50,22 @@
               </div>
               <div class="hb-muted hb-caption hb-break">{{ f.feed_url }}</div>
               {% if f.last_error %}
-              <div class="hb-danger hb-caption" title="{{ f.last_error | e }}">刷新异常（{{ f.consecutive_errors }} 次）：{{ f.last_error[:90] }}</div>
+              <div class="hb-feed-error hb-danger hb-caption" title="{{ f.last_error | e }}">刷新异常（{{ f.consecutive_errors }} 次）：{{ f.last_error[:90] }}</div>
               {% endif %}
             </div>
           </td>
           <td class="hb-muted hb-tabular"><a href="/entries?feed_id={{ f.feed_id }}" class="hb-source-link">{{ f.entry_count }} 篇</a></td>
           <td>
-            <input type="checkbox" role="switch" class="input" data-action="feed-fulltext" data-feed-id="{{ f.feed_id }}" {% if f.fetch_fulltext %}checked{% endif %} aria-label="自动获取全文 {{ f.title or f.feed_url }}" />
+            <label class="hb-feed-switch">
+              <span>自动获取全文</span>
+              <input type="checkbox" role="switch" class="input" name="fetch_fulltext" data-feed-id="{{ f.feed_id }}" {% if f.fetch_fulltext %}checked{% endif %} aria-label="自动获取全文 {{ f.title or f.feed_url }}" />
+            </label>
           </td>
           <td>
-            <input type="checkbox" role="switch" class="input" data-action="feed-enabled" data-feed-id="{{ f.feed_id }}" {% if f.enabled %}checked{% endif %} aria-label="启用 {{ f.title or f.feed_url }}" />
+            <label class="hb-feed-switch">
+              <span>启用</span>
+              <input type="checkbox" role="switch" class="input" name="enabled" data-feed-id="{{ f.feed_id }}" {% if f.enabled %}checked{% endif %} aria-label="启用 {{ f.title or f.feed_url }}" />
+            </label>
           </td>
           <td class="hb-align-right">
             <div class="hb-row hb-row-tight hb-row-end hb-row-actions">
@@ -85,6 +91,21 @@
   </div>
   {% endif %}
 </div>
+
+<dialog id="hb-confirm-dialog" class="alert-dialog" aria-labelledby="hb-confirm-title" aria-describedby="hb-confirm-message">
+  <div>
+    <header>
+      <h2 id="hb-confirm-title">删除订阅</h2>
+      <p id="hb-confirm-message" class="hb-break"></p>
+    </header>
+    <footer>
+      <form method="dialog" class="hb-row hb-row-end">
+        <button class="btn" data-variant="outline" value="cancel" autofocus>取消</button>
+        <button class="btn" data-variant="destructive" value="delete">删除</button>
+      </form>
+    </footer>
+  </div>
+</dialog>
 
 <dialog id="hb-add-feed-dialog" class="dialog" aria-labelledby="hb-add-feed-title">
   <div>
