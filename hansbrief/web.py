@@ -237,7 +237,7 @@ def _render_edition_page(request: Request, edition_id: int | None) -> HTMLRespon
             ).fetchone()
         all_rows = conn.execute(
             """
-            SELECT id, edition_no, item_count, created_at
+            SELECT id, edition_no, created_at
             FROM editions
             ORDER BY edition_no DESC
             LIMIT 120

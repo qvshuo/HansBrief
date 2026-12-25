@@ -21,12 +21,9 @@
         {% endif %}
       </h1>
       {% if edition %}
-      <div class="hb-meta hb-edition-meta">
+      <div class="hb-meta">
         <span class="hb-edition-date">{{ edition.created_at | local_date }}</span>
-        <span class="hb-edition-stats">
-          <span>{{ edition.item_count }} 篇</span>
-          <span class="hb-dot">约 {{ edition.estimated_minutes }} 分钟</span>
-        </span>
+        <span class="hb-dot hb-muted">约 {{ edition.estimated_minutes }} 分钟</span>
       </div>
       {% endif %}
     </header>
@@ -117,7 +114,7 @@
           {% for group in edition.groups %}
           {% set items = group["items"] %}
           <div class="hb-toc-group">
-            <div class="hb-toc-group-title">{{ group.theme }} <span class="hb-muted">{{ items | length }} 篇</span></div>
+            <div class="hb-toc-group-title">{{ group.theme }}</div>
             <ul id="toc-group-{{ loop.index }}">
               {% for item in items %}
               <li{% if loop.index > preview_count %} class="hb-toc-extra"{% endif %}><a href="#item-{{ item.primary_entry_id }}">{{ item.title }}</a></li>
