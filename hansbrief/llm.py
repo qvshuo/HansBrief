@@ -462,13 +462,19 @@ class LLMClient:
                 break
             except ValidationError as exc:
                 errors = exc.errors(include_input=False)
-                if not all(error["type"] == "missing" for error in errors):
+                if all(error["type"] == "missing" for error in errors):
+                    fields = "、".join(sorted({str(error["loc"][-1]) for error in errors}))
+                    problem = "模型遗漏了必填字段"
+                    feedback = f"{problem} {fields}"
+                elif len(errors) == 1 and errors[0]["type"] == "model_feedback":
+                    problem = errors[0]["msg"]
+                    feedback = f"{problem}。{errors[0]['ctx']['hint']}"
+                else:
                     raise LLMError("模型返回格式异常，请稍后重试") from exc
-                fields = "、".join(sorted({str(error["loc"][-1]) for error in errors}))
-                logger.warning("%s 响应缺少必填字段 %s（%d 处）", task_name, fields, len(errors))
+                logger.warning("%s 第 %d 次响应异常：%s", task_name, attempt + 1, feedback)
                 if attempt:
-                    raise LLMError("模型连续两次遗漏必填字段，请稍后重试") from None
-                messages[-1]["content"] += f"\n\n上次输出遗漏了必填字段 {fields}。请逐项核对，重新输出完整 JSON。"
+                    raise LLMError(f"重试后仍未通过校验：{problem}，请稍后重试") from None
+                messages[-1]["content"] += f"\n\n上次输出有误：{feedback}。请逐项核对，重新输出完整 JSON。"
             except ValueError as exc:
                 raise LLMError("模型返回格式异常，请稍后重试") from exc
 

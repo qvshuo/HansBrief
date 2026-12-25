@@ -51,9 +51,7 @@ def _strip_code_fence(text: str) -> str:
 
 
 def _clean_translated_title(text: str) -> str:
-    cleaned = re.sub(r"\s+", " ", (text or "").strip())
-    cleaned = _strip_code_fence(cleaned)
-    return cleaned.strip("\"'「」『』“”‘’ ").strip()
+    return " ".join(_strip_code_fence(text).split())
 
 
 def _is_verbatim_block(block: str) -> bool:

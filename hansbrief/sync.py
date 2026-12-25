@@ -14,6 +14,7 @@ import httpx
 from hansbrief.config import (
     FULLTEXT_CONCURRENCY,
     RSS_FETCH_CONCURRENCY,
+    RSS_INITIAL_ENTRY_LIMIT,
     RSS_INITIAL_LOOKBACK_HOURS,
     RSS_MAX_ARTICLE_AGE_DAYS,
     RSS_POLL_INTERVAL_MINUTES,
@@ -282,7 +283,11 @@ def _ingest_feed_entries(
             pub_dt = parse_iso_utc(item.published_at) or now_dt
             published_iso = pub_dt.isoformat(timespec="seconds")
 
-            skip = (canonical and canonical in seen_urls) or (plain_text and content_hash in seen_hashes)
+            skip = (
+                (is_initial_check and len(new_eligible_ids) >= RSS_INITIAL_ENTRY_LIMIT)
+                or (canonical and canonical in seen_urls)
+                or (plain_text and content_hash in seen_hashes)
+            )
             if not item.date_missing:
                 cutoff = initial_cutoff_dt if is_initial_check and new_eligible_ids else stale_cutoff_dt
                 skip = skip or pub_dt < cutoff

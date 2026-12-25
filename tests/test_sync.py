@@ -550,9 +550,27 @@ def test_failed_ingest_is_isolated_and_retry_keeps_recent_articles(tmp_db, monke
     with monkeypatch.context() as m:
         m.setattr(sync, "_ingest_feed_entries", fail_one)
         result = sync_feeds(tmp_db, transport=transport)
-    assert (result.feeds_failed, result.feeds_succeeded, result.inserted) == (1, 1, 12)
+    assert (result.feeds_failed, result.feeds_succeeded, result.inserted, result.seeded_skipped) == (1, 1, 5, 7)
     retry = sync_feeds(tmp_db, transport=transport, force=True)
-    assert retry.inserted == 12 and retry.seeded_skipped == 0
+    assert (retry.inserted, retry.seeded_skipped) == (5, 7)
+
+
+def test_initial_limit_counts_only_newest_eligible_entries(tmp_db):
+    add_feed(tmp_db, feed_url="https://example.org/rss")
+    now = datetime(2026, 12, 22, tzinfo=timezone.utc)
+    items = [
+        {"id": str(i), "url": f"https://example.org/{i}", "date_published": f"2026-12-21T{i:02}:00:00Z"}
+        for i in range(8)
+    ]
+    items.append(dict(items[-1], id="duplicate"))
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"title": "Feed", "items": items}))
+    first = sync_feeds(tmp_db, transport=transport, now=now)
+    assert (first.inserted, first.seeded_skipped) == (5, 4)
+    with tmp_db.read() as conn:
+        assert {row[0] for row in conn.execute("SELECT entry_uid FROM entries")} == {"3", "4", "5", "6", "7"}
+    items.extend({"id": str(i), "title": f"New {i}"} for i in range(8, 15))
+    refresh = sync_feeds(tmp_db, transport=transport, now=now, force=True)
+    assert (refresh.inserted, refresh.seeded_skipped) == (7, 0)
 
 
 def test_search_migration_preserves_overlapping_document_ids(tmp_db):

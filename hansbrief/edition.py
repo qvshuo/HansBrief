@@ -5,12 +5,13 @@ import re
 import sqlite3
 import threading
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
-from itertools import batched
+from itertools import batched, islice
 from typing import Annotated, Any, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, Field, ValidationInfo, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 from hansbrief.config import (
     EDITION_DEEP_LIMIT,
@@ -69,6 +70,7 @@ _RE_LEAKED_INTERNAL_ID = re.compile(
     r"(?:\[\s*(?:entry_id\s*=\s*\d+|#\d+)\s*\]|"
     r"\(\s*(?:entry_id\s*=\s*\d+|entry\s+#?\d+|#\d+)\s*\)|"
     r"（\s*(?:entry_id\s*=\s*\d+|entry\s+#?\d+|条目\s*#?\d+|#\d+)\s*）|"
+    r"\[?\bentry_ids\s*[:=]\s*\[\s*\d+(?:\s*,\s*\d+)*\s*\]\]?|"
     r"\[?\b(?:entry|edition|prior_edition)_id\s*(?:[:=]\s*)?\d+\b\]?|"
     r"\bentry\s+#?\d+\b)",
     re.IGNORECASE,
@@ -93,7 +95,6 @@ class EditionItemOutput(BaseModel):
     title: EditorialText
     summary: EditorialText
     delta_note: EditorialText = ""
-    prior_edition_id: int | None = None
     signal_score: int = Field(default=60, ge=0, le=100)
     confidence_score: int = Field(default=70, ge=0, le=100)
     facts: list[FactClaim] = Field(default_factory=list)
@@ -115,9 +116,20 @@ class EditionOutput(BaseModel):
     @classmethod
     def _check_sources(cls, groups: list[EditionGroupOutput], info: ValidationInfo) -> list[EditionGroupOutput]:
         items = [item for group in groups for item in group.items]
-        sources = [tuple(sorted(item.entry_ids)) for item in items]
-        if info.context and sorted(sources) != info.context["stories"]:
-            raise ValueError("日报引用与选题不一致")
+        if info.context:
+            expected = info.context["stories"]
+            actual = Counter(tuple(sorted(item.entry_ids)) for item in items)
+            if actual != expected:
+                missing = list((expected - actual).elements())
+                extra = list((actual - expected).elements())
+                raise PydanticCustomError(
+                    "model_feedback",
+                    "日报引用与选题不一致",
+                    {
+                        "hint": f"遗漏的 entry_ids 为 {json_dumps(missing)}，多出或重复的为 {json_dumps(extra)}。"
+                        "每个选题的来源组合必须完整保留且只出现一次"
+                    },
+                )
         if any(not item.summary for item in items):
             raise ValueError("报道缺少摘要")
         return groups
@@ -239,6 +251,32 @@ def _load_inbox(db: Database) -> list[dict[str, Any]]:
         )]
 
 
+def _selection_batches(rows: list[dict[str, Any]], size: int) -> Iterator[tuple[dict[str, Any], ...]]:
+    by_feed: dict[int, list[int]] = {}
+    for index, row in enumerate(rows):
+        by_feed.setdefault(row["feed_id"], []).append(index)
+
+    batches: list[list[int]] = []
+    overflow: list[int] = []
+    for indices in sorted(by_feed.values(), key=len, reverse=True):
+        if len(indices) > size:
+            overflow.extend(indices)
+            continue
+        for batch in batches:
+            if len(batch) + len(indices) <= size:
+                batch.extend(indices)
+                break
+        else:
+            batches.append(indices)
+
+    remaining = iter(sorted(overflow))
+    for batch in batches:
+        batch.extend(islice(remaining, size - len(batch)))
+        yield tuple(rows[i] for i in sorted(batch))
+    for batch in batched(remaining, size):
+        yield tuple(rows[i] for i in batch)
+
+
 def _complete_batch[T, R](
     batch: tuple[T, ...], complete: Callable[[tuple[T, ...], int], R], cap: int,
 ) -> list[R]:
@@ -357,7 +395,7 @@ def generate_edition(
     excluded: list[Exclusion] = []
     if on_progress:
         on_progress("select", "整理稿件中")
-    for batch in batched(rows, select_batch_size):
+    for batch in _selection_batches(rows, select_batch_size):
         for plan in _complete_batch(batch, select, 420):
             stories.extend(plan.stories)
             excluded.extend(plan.excluded)
@@ -382,9 +420,9 @@ def generate_edition(
             story.depth = "pulse"
         if story.prior_edition_id not in memory_by_id:
             story.prior_edition_id = None
-    planned_depth = {eid: story.depth for story in stories for eid in story.entry_ids}
+    story_by_entry = {eid: story for story in stories for eid in story.entry_ids}
     fulltext_targets = [
-        eid for eid in planned_depth if pool[eid]["fetch_fulltext"]
+        eid for eid in story_by_entry if pool[eid]["fetch_fulltext"]
         and pool[eid]["fulltext_status"] == "none" and pool[eid]["url"]
     ]
     if fulltext_targets:
@@ -409,7 +447,7 @@ def generate_edition(
             prompt_version=write_prompt.version,
             schema_cls=EditionOutput,
             user_prompt=_format_write_prompt(ref_text, batch, pool, bodies, cap, tz),
-            context={"stories": sorted(tuple(sorted(st.entry_ids)) for st in batch)},
+            context={"stories": Counter(tuple(sorted(st.entry_ids)) for st in batch)},
         )
         return draft
 
@@ -419,10 +457,10 @@ def generate_edition(
     for batch in batched(stories, write_batch_size):
         drafts.extend(_complete_batch(batch, write, 6000))
 
-    groups = _hydrate_and_rank(drafts, pool, planned_depth, memory_by_id)
+    groups = _hydrate_and_rank(drafts, pool, story_by_entry, memory_by_id)
     return _commit_edition(
         db, drafts[0], groups,
-        selected_entry_ids=set(planned_depth),
+        selected_entry_ids=set(story_by_entry),
         archived_ids=archived_ids,
         pool_count=len(rows),
         now_iso=now_dt.isoformat(timespec="seconds"),
@@ -432,7 +470,7 @@ def generate_edition(
 
 def _hydrate_and_rank(
     drafts: list[EditionOutput], pool_by_id: dict[int, dict[str, Any]],
-    planned_depth: dict[int, str], memory_by_id: dict[int, dict[str, Any]],
+    story_by_entry: dict[int, PlannedStory], memory_by_id: dict[int, dict[str, Any]],
 ) -> list[dict[str, Any]]:
     by_theme: dict[str, list[dict[str, Any]]] = {}
 
@@ -456,8 +494,9 @@ def _hydrate_and_rank(
             sources.sort(key=lambda s: s.get("published_at") or "", reverse=True)
             feed_titles = list({src["feed_id"]: src["feed_title"] for src in sources}.values())
             item_title = it.title or sources[0]["title"]
-            depth = planned_depth[it.entry_ids[0]]
-            prior_id = it.prior_edition_id if it.prior_edition_id in memory_by_id else None
+            story = story_by_entry[it.entry_ids[0]]
+            depth = story.depth
+            prior_id = story.prior_edition_id
             prior_no = memory_by_id[prior_id]["edition_no"] if prior_id is not None else None
             facts = [fact.model_dump() for fact in it.facts if fact.claim]
             divergence = it.divergence
@@ -468,7 +507,7 @@ def _hydrate_and_rank(
                 "depth": depth,
                 "title": item_title,
                 "summary": it.summary,
-                "delta_note": it.delta_note if depth == "deep" else "",
+                "delta_note": it.delta_note if depth == "deep" and prior_id is not None else "",
                 "prior_edition_id": prior_id,
                 "prior_edition_no": prior_no,
                 "signal_score": it.signal_score,

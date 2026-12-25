@@ -13,10 +13,14 @@ from pydantic import BaseModel, ValidationError
 from hansbrief.actions import translate_entry_full
 from hansbrief.config import AppConfig, load_config
 from hansbrief.db import Database, utc_now_iso
-from hansbrief.edition import count_unbriefed_entries, generate_edition
+from hansbrief.edition import _selection_batches, count_unbriefed_entries, generate_edition
 from hansbrief.llm import LLMClient, LLMContextLengthError, LLMError
 from hansbrief.prompts import PromptLoader
 from hansbrief.text_utils import sanitize_html
+
+
+SELECT_PROMPT = PromptLoader().get("editorial_select").content
+TITLE_PROMPT = PromptLoader().get("translate_title").content
 
 
 def _seed_entry(
@@ -101,7 +105,7 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
         body = json.loads(req.content.decode("utf-8"))
         assert "max_tokens" not in body
         sys_p = body["messages"][0]["content"]
-        if "第一阶段" in sys_p:
+        if sys_p == SELECT_PROMPT:
             out = {
                 "excluded": [{"entry_id": eid_ad, "reason": "ad"}],
                 "stories": [
@@ -126,7 +130,6 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
                                 "title": "PostgreSQL 18.2 修复 CVE-2026-1142",
                                 "summary": "修复逻辑复制内存泄漏 CVE-2026-1142，并行索引构建提速 14%。",
                                 "delta_note": "",
-                                "prior_edition_id": None,
                                 "signal_score": 88,
                                 "confidence_score": 92,
                                 "facts": [
@@ -194,7 +197,7 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
         body = json.loads(req.content.decode("utf-8"))
         sys_p = body["messages"][0]["content"]
         usr_p = body["messages"][1]["content"]
-        if "第一阶段" in sys_p:
+        if sys_p == SELECT_PROMPT:
             assert f"[edition_id={ed1_id}]" in usr_p
             out = {
                 "stories": [
@@ -219,7 +222,6 @@ def test_two_pass_edition_lazy_fulltext_and_reader_memory(
                                 "title": "ARM64 高 WAL 场景仍触发 OOM",
                                 "summary": "开发者实测限制 max_slot_wal_keep_size=8GB 后缓解。",
                                 "delta_note": "相对上期官方修复，出现高 WAL 边界反例。",
-                                "prior_edition_id": ed1_id,
                                 "signal_score": 76,
                                 "confidence_score": 85,
                                 "facts": [],
@@ -294,9 +296,9 @@ def test_translate_adaptive_and_config(
         body = json.loads(req.content.decode("utf-8"))
         sys_p = body["messages"][0]["content"]
         usr_p = body["messages"][1]["content"]
-        if "specialized in HTML" not in sys_p:
+        if sys_p == TITLE_PROMPT:
             title_calls += 1
-            return httpx.Response(200, json={"choices": [{"message": {"content": "长篇工程文章"}}]})
+            return httpx.Response(200, json={"choices": [{"message": {"content": "“开放”意味着什么？"}}]})
         if len(usr_p) > 2200 and usr_p.count("<p>") > 1:
             overflows += 1
             return httpx.Response(400, json={"error": {"message": "maximum context length exceeded"}})
@@ -312,7 +314,7 @@ def test_translate_adaptive_and_config(
     app_config.llm.translate.api_key = "tr-key"
     llm_tr = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(tr_handler))
     tr_res = translate_entry_full(tmp_db, app_config, llm_tr, PromptLoader(), eid)
-    assert title_calls == 1 and tr_res["zh_title"] == "长篇工程文章"
+    assert title_calls == 1 and tr_res["zh_title"] == "“开放”意味着什么？"
     assert overflows >= 1 and chunks >= 3
     assert "https://img.test/hero.jpg" in tr_res["safe_translation_html"]
     assert "hb-img.local" not in tr_res["safe_translation_html"]
@@ -410,7 +412,7 @@ def test_scoring_ordering_and_multisource_counts(
 
     def handler(req: httpx.Request) -> httpx.Response:
         sys_p = json.loads(req.content.decode("utf-8"))["messages"][0]["content"]
-        if "第一阶段" in sys_p:
+        if sys_p == SELECT_PROMPT:
             out = {
                 "stories": [
                     {"theme": "综合", "depth": "pulse", "entry_ids": [s1, s2], "working_angle": "same feed"},
@@ -484,6 +486,15 @@ def test_scoring_ordering_and_multisource_counts(
     assert same_item["article_count"] == 2
 
 
+def test_selection_keeps_related_feed_entries_in_one_batch():
+    rows = [{"id": i, "feed_id": feed} for i, feed in enumerate([1, 2, 3, 1, 2, 3, 1, 3, 1])]
+    batches = list(_selection_batches(rows, 5))
+    assert sorted(row["id"] for batch in batches for row in batch) == list(range(len(rows)))
+    assert sorted(map(len, batches)) == [4, 5]
+    for feed in (1, 2, 3):
+        assert sum(any(row["feed_id"] == feed for row in batch) for batch in batches) == 1
+
+
 def test_stratified_pool_fairness_and_char_count(
     tmp_db: Database, app_config: AppConfig
 ) -> None:
@@ -543,7 +554,7 @@ def test_stratified_pool_fairness_and_char_count(
         body = json.loads(req.content.decode("utf-8"))
         sys_p = body["messages"][0]["content"]
         usr_p = body["messages"][1]["content"]
-        if "第一阶段" in sys_p:
+        if sys_p == SELECT_PROMPT:
             select_user_prompt = usr_p
             pool_block = usr_p.rsplit("）：\n", 1)[1]
             batch = [
@@ -674,6 +685,7 @@ def test_similar_articles_keep_both_sources_and_interleave_feeds(
     from hansbrief.edition import _load_inbox, _strip_internal_ids
 
     assert _strip_internal_ids("修复漏洞 [entry_id=12] (entry 34) [#56]") == "修复漏洞"
+    assert _strip_internal_ids("合并报道 entry_ids=[12, 15]") == "合并报道"
     assert _strip_internal_ids("issue #123 remains open") == "issue #123 remains open"
 
     reprint_a = _seed_entry(
@@ -713,7 +725,7 @@ def test_similar_articles_keep_both_sources_and_interleave_feeds(
         body = json.loads(req.content.decode("utf-8"))
         sys_p = body["messages"][0]["content"]
         usr_p = body["messages"][1]["content"]
-        if "第一阶段" in sys_p:
+        if sys_p == SELECT_PROMPT:
             assert "过滤规则：" in usr_p and "屏蔽规则：" not in usr_p
             out = {
                 "stories": [
@@ -803,7 +815,7 @@ def test_invalid_editorial_response_keeps_inbox_and_allows_retry(tmp_db, app_con
     responses = iter([
         {}, {}, {"stories": [{"theme": "主题", "entry_ids": [999]}]},
         {"stories": [{"theme": "主题", "entry_ids": [first]}], "excluded": [{"entry_id": other, "reason": "ad"}]},
-        {"groups": []}, draft(other), draft(first, "[entry_id=1]"), draft(first),
+        {"groups": []}, draft(other), draft(other), draft(first, "[entry_id=1]"), draft(first),
     ])
 
     def respond(request):
@@ -893,7 +905,7 @@ def test_missing_write_sources_retry_once_without_guessing_or_caching(tmp_db, ap
 
     def respond(request):
         system, user = [m["content"] for m in json.loads(request.content)["messages"]]
-        if "第一阶段" in system:
+        if system == SELECT_PROMPT:
             data = {"stories": [{"theme": "进展", "entry_ids": group} for group in sources]}
         else:
             writes.append(user)
@@ -906,7 +918,7 @@ def test_missing_write_sources_retry_once_without_guessing_or_caching(tmp_db, ap
 
     llm = LLMClient(tmp_db, app_config, transport=httpx.MockTransport(respond))
     try:
-        with pytest.raises(LLMError, match="连续两次遗漏"):
+        with pytest.raises(LLMError, match="重试后"):
             generate_edition(tmp_db, app_config, llm, PromptLoader())
         assert len(writes) == 2
         assert count_unbriefed_entries(tmp_db) == 17
@@ -933,7 +945,7 @@ def test_batched_coverage_and_atomic_retry(tmp_db, app_config):
 
     def respond(request):
         system, user = [m["content"] for m in json.loads(request.content)["messages"]]
-        if "第一阶段" in system:
+        if system == SELECT_PROMPT:
             batch = list(map(int, re.findall(r"^\[#(\d+) \|", user, re.M)))
             selects.append(len(batch))
             data = {"stories": [
@@ -943,9 +955,14 @@ def test_batched_coverage_and_atomic_retry(tmp_db, app_config):
         else:
             batch = list(map(int, re.findall(r"^--- 文章 \[entry_id=(\d+)", user, re.M)))
             writes.append(len(batch))
-            if len(writes) == 7:
+            if len(writes) == 8:
                 return httpx.Response(401)
             items = [{"title": f"更新 {i}", "summary": "已发布。", "entry_ids": [i]} for i in batch]
+            if len(writes) == 2:
+                items[-1]["entry_ids"] = [batch[0]]
+            if len(writes) == 3:
+                assert f"遗漏的 entry_ids 为 [[{batch[-1]}]]" in user
+                assert f"多出或重复的为 [[{batch[0]}]]" in user
             data = {"groups": [{"theme": "更新", "items": items}]}
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(data)}}]})
 
@@ -958,7 +975,7 @@ def test_batched_coverage_and_atomic_retry(tmp_db, app_config):
     finally:
         llm.close()
     assert selects == [80, 17]
-    assert writes == [16] * 6 + [1, 1]
+    assert writes == [16] * 7 + [1, 1]
     assert result["edition"]["edition_no"] == 1
     [group] = result["edition"]["groups"]
     items = group["items"]
@@ -974,7 +991,7 @@ def test_truncated_batch_splits_without_dropping_articles(tmp_db, app_config):
 
     def respond(request):
         system, user = [m["content"] for m in json.loads(request.content)["messages"]]
-        if "第一阶段" in system:
+        if system == SELECT_PROMPT:
             data = {"stories": []}
         else:
             ids = re.findall(r"^--- 文章 \[entry_id=(\d+)", user, re.M)
